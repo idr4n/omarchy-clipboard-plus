@@ -4,9 +4,12 @@ import Quickshell.Wayland
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as NativeDialogs
+import QtQuick.Effects
+import QtQuick.Shapes
 import qs.Commons
 import qs.Ui
 import "ClipboardHistory.js" as ClipboardHistory
+import "Icons.js" as Icons
 
 Item {
   id: root
@@ -103,6 +106,10 @@ Item {
   property color selectedBackground: Color.menu.selectedBackground
   property color selectedText: Color.menu.selectedText
   readonly property int cornerRadius: Style.cornerRadius
+  // Surfaces nested one level inside the card follow its corners; see the corner rule in docs/clipboard-layout-pins/spec.md.
+  readonly property real innerRadius: root.cornerRadius > 0
+    ? Math.max(root.cornerRadius - root.contentMargin, Math.round(root.cornerRadius * 0.6))
+    : 0
   property string fontFamily: Style.font.menuFamily
   property int contentMargin: Style.spacing.panelPadding
   property int contentSpacing: Style.spacing.md
@@ -116,22 +123,127 @@ Item {
   property int rowHeight: Math.max(Style.space(64), Style.font.title + Style.font.caption + Style.space(24))
   // Fit the viewport to whole rows without tying its height to results or scroll position.
   readonly property real cardHeightLimit: Math.max(0, Math.min(Style.space(640), panel.height - Style.gapsOut * 2))
+  property int searchFieldHeight: Math.max(root.headerHeight + Style.space(6), filterBar.height + Style.space(16))
+  // Breathing room between the search field and the list/preview, as in the reference layout.
+  property int searchGap: Math.max(root.contentSpacing * 2, Style.space(22))
+  property int countHeaderHeight: Math.max(Style.space(16), Style.font.caption + Style.space(6))
+  readonly property real captionLetterSpacing: Style.spaceReal(1.5)
   readonly property real listChromeHeight: card.contentTopInset + card.contentBottomInset
-    + root.headerHeight + filterBar.height + root.footerHeight + root.contentSpacing * 3
+    + root.searchFieldHeight + root.searchGap + root.countHeaderHeight + root.footerHeight + root.contentSpacing * 2
   readonly property int fullRowCapacity: Math.max(0, Math.floor(
     (root.cardHeightLimit - root.listChromeHeight + resultList.spacing) / (root.rowHeight + resultList.spacing)))
   readonly property int historyLimit: ClipboardHistory.maxHistoryEntries
   property int displayLimit: 60
+  property int matchCount: 0
 
   readonly property var typeFilters: ["all", "text", "links", "images", "colors"]
-  readonly property var filterIcons: ({ all: "", text: "󰈙", links: "󰌷", images: "󰋩", colors: "󰏘" })
+  readonly property var filterIcons: ({ all: "", text: "text", links: "link", images: "image", colors: "color" })
 
   onTypeFilterChanged: Qt.callLater(root.ensureActiveFilterVisible)
+
+  // Hugeicons stroke-rounded icon from Icons.js, drawn on its 24-unit grid and scaled to the item size.
+  // Icons.js icons have at most four paths (checked by tests/clipboard-history.js).
+  component HugeIcon: Shape {
+    id: icon
+    property string name: ""
+    property color color: root.foreground
+    property bool filled: false
+    readonly property var paths: Icons.paths[icon.name] || []
+    readonly property real unit: Math.max(0.001, Math.min(width, height) / Icons.viewBox)
+    readonly property real stroke: Math.max(1, Icons.strokeWidth * unit) / unit
+
+    implicitWidth: Style.font.heading
+    implicitHeight: implicitWidth
+    preferredRendererType: Shape.CurveRenderer
+    transform: Scale { xScale: icon.unit; yScale: icon.unit }
+
+    ShapePath {
+      strokeColor: icon.paths.length > 0 ? icon.color : "transparent"
+      strokeWidth: icon.stroke
+      fillColor: icon.filled && icon.paths.length > 0 ? icon.color : "transparent"
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      PathSvg { path: icon.paths[0] || "" }
+    }
+    ShapePath {
+      strokeColor: icon.paths.length > 1 ? icon.color : "transparent"
+      strokeWidth: icon.stroke
+      fillColor: icon.filled && icon.paths.length > 1 ? icon.color : "transparent"
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      PathSvg { path: icon.paths[1] || "" }
+    }
+    ShapePath {
+      strokeColor: icon.paths.length > 2 ? icon.color : "transparent"
+      strokeWidth: icon.stroke
+      fillColor: icon.filled && icon.paths.length > 2 ? icon.color : "transparent"
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      PathSvg { path: icon.paths[2] || "" }
+    }
+    ShapePath {
+      strokeColor: icon.paths.length > 3 ? icon.color : "transparent"
+      strokeWidth: icon.stroke
+      fillColor: icon.filled && icon.paths.length > 3 ? icon.color : "transparent"
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      PathSvg { path: icon.paths[3] || "" }
+    }
+  }
+
+  component FilterPill: Rectangle {
+    id: pill
+    property string filter: ""
+    readonly property bool current: root.typeFilter === pill.filter
+    readonly property color contentColor: current ? root.selectedText : root.foreground
+    readonly property real horizontalPadding: Style.space(10)
+
+    implicitWidth: pillContent.implicitWidth + horizontalPadding * 2
+    implicitHeight: Math.max(Style.space(24), pillLabel.implicitHeight + Style.space(4))
+    radius: Math.min(height / 2, root.innerRadius)
+    color: current ? root.selectedBackground
+      : pillMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.selectedText)
+      : "transparent"
+
+    Row {
+      id: pillContent
+      anchors.centerIn: parent
+      spacing: Style.spacing.controlGap
+
+      HugeIcon {
+        anchors.verticalCenter: parent.verticalCenter
+        visible: name !== ""
+        name: root.filterIcons[pill.filter] || ""
+        width: Style.font.caption + Style.space(2)
+        height: width
+        color: pill.contentColor
+      }
+
+      Text {
+        id: pillLabel
+        anchors.verticalCenter: parent.verticalCenter
+        text: pill.filter.charAt(0).toUpperCase() + pill.filter.slice(1)
+        textFormat: Text.PlainText
+        color: pill.contentColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: pill.current
+      }
+    }
+
+    MouseArea {
+      id: pillMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.setTypeFilter(pill.filter)
+    }
+  }
 
   component ColorSwatch: Item {
     id: swatch
     property color value: "transparent"
-    property real cornerRadius: root.cornerRadius
+    property real cornerRadius: root.innerRadius
     property real borderWidth: Style.normalBorderWidth
     readonly property color checkerLight: Qt.rgba(root.background.r, root.background.g, root.background.b, 1)
     readonly property color checkerDark: Qt.tint(checkerLight, Util.alpha(root.foreground, 0.25))
@@ -156,14 +268,10 @@ Item {
         context.save()
         context.beginPath()
         context.moveTo(radius, 0)
-        context.lineTo(width - radius, 0)
-        context.quadraticCurveTo(width, 0, width, radius)
-        context.lineTo(width, height - radius)
-        context.quadraticCurveTo(width, height, width - radius, height)
-        context.lineTo(radius, height)
-        context.quadraticCurveTo(0, height, 0, height - radius)
-        context.lineTo(0, radius)
-        context.quadraticCurveTo(0, 0, radius, 0)
+        context.arcTo(width, 0, width, height, radius)
+        context.arcTo(width, height, 0, height, radius)
+        context.arcTo(0, height, 0, 0, radius)
+        context.arcTo(0, 0, width, 0, radius)
         context.closePath()
         context.clip()
         context.fillStyle = swatch.checkerLight
@@ -197,7 +305,7 @@ Item {
 
     ColorSwatch {
       anchors.horizontalCenter: parent.horizontalCenter
-      width: parent.swatchSize
+      width: Math.max(1, parent.swatchSize)
       height: width
       value: parent.value ? parent.value.swatchColor : "transparent"
     }
@@ -226,6 +334,13 @@ Item {
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
     }
+  }
+
+  TextMetrics {
+    id: ordinalMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.heading
+    text: "00"
   }
 
   function open(payloadJson) {
@@ -494,6 +609,7 @@ Item {
 
   function rebuildDisplay() {
     var rows = ClipboardHistory.displayRows(root.preparedHistory, root.filterText, root.displayLimit, root.typeFilter)
+    root.matchCount = ClipboardHistory.matchCount(root.preparedHistory, root.filterText, root.typeFilter)
 
     displayModel.clear()
     for (var i = 0; i < rows.length; i++) {
@@ -1362,7 +1478,7 @@ Item {
           selectedBackground: root.selectedBackground
           selectedText: root.selectedText
           fontFamily: root.fontFamily
-          cornerRadius: root.cornerRadius
+          cornerRadius: root.innerRadius
           onCanceled: root.cancelClearHistory()
           onConfirmed: root.confirmClearHistory()
         }
@@ -1378,79 +1494,119 @@ Item {
         anchors.leftMargin: card.contentLeftInset
         spacing: root.contentSpacing
 
-        Text {
+        Rectangle {
+          id: searchField
           width: parent.width
-          height: root.headerHeight
-          text: root.filterText || "Search clipboard…"
-          textFormat: Text.PlainText
-          color: root.foreground
-          opacity: root.filterText ? 1 : 0.58
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.heading
-          elide: Text.ElideRight
-          verticalAlignment: Text.AlignVCenter
-        }
+          height: root.searchFieldHeight
+          radius: root.innerRadius
+          color: Util.alpha(root.foreground, 0.055)
 
-        Flickable {
-          id: filterBar
-          width: parent.width
-          height: filterPills.implicitHeight
-          contentWidth: filterPills.implicitWidth
-          contentHeight: height
-          flickableDirection: Flickable.HorizontalFlick
-          boundsBehavior: Flickable.StopAtBounds
-          interactive: contentWidth > width
-          clip: true
-          onWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
-          onContentWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
+          readonly property real inset: Math.max(Style.space(4), (height - filterBar.height) / 2)
 
-          Row {
-            id: filterPills
-            spacing: Style.space(6)
+          HugeIcon {
+            id: searchGlyph
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(14)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.font.heading + Style.space(2)
+            height: width
+            name: "search"
+            color: root.foreground
+            opacity: 0.58
+          }
 
-            Repeater {
-              id: filterRepeater
-              model: root.typeFilters
+          Text {
+            anchors.left: searchGlyph.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: filterBar.left
+            anchors.rightMargin: Style.space(10)
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            text: root.filterText || "Search clipboard…"
+            textFormat: Text.PlainText
+            color: root.foreground
+            opacity: root.filterText ? 1 : 0.58
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+          }
 
-              Button {
-                required property string modelData
-                height: Math.max(Style.space(24), implicitHeight)
-                text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
-                iconText: root.filterIcons[modelData]
-                selected: root.typeFilter === modelData
-                foreground: root.foreground
-                accent: root.selectedText
-                background: Util.alpha(root.foreground, 0.055)
-                fontFamily: root.fontFamily
-                fontSize: Style.font.caption
-                iconSize: Style.font.caption
-                horizontalPadding: Style.space(10)
-                verticalPadding: Style.space(2)
-                radius: height / 2
-                onClicked: root.setTypeFilter(modelData)
+          // Pills keep their full width until the query reaches its minimum, then flick.
+          Flickable {
+            id: filterBar
+            anchors.right: parent.right
+            anchors.rightMargin: searchField.inset
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(0, Math.min(filterPills.implicitWidth,
+              searchField.width - searchField.inset - searchGlyph.x - searchGlyph.width - Style.space(20) - Style.space(96)))
+            height: filterPills.implicitHeight
+            contentWidth: filterPills.implicitWidth
+            contentHeight: height
+            flickableDirection: Flickable.HorizontalFlick
+            boundsBehavior: Flickable.StopAtBounds
+            interactive: contentWidth > width
+            clip: true
+            onWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
+            onContentWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
+
+            Row {
+              id: filterPills
+              spacing: Style.space(4)
+
+              Repeater {
+                id: filterRepeater
+                model: root.typeFilters
+
+                FilterPill {
+                  required property string modelData
+                  filter: modelData
+                }
               }
             }
           }
         }
 
+        // With the column spacing on both sides, this makes the gap below the search field equal searchGap.
         Item {
           width: parent.width
-          height: Math.max(0, parent.height - root.headerHeight - filterBar.height - root.footerHeight - root.contentSpacing * 3)
+          height: Math.max(0, root.searchGap - root.contentSpacing * 2)
+        }
+
+        Item {
+          id: contentArea
+          width: parent.width
+          height: Math.max(0, parent.height - root.searchFieldHeight - root.searchGap - root.footerHeight - root.contentSpacing)
 
           Row {
             anchors.fill: parent
-            spacing: 0
+            spacing: root.contentMargin
 
-            Item {
+            Column {
               id: resultsPane
-              width: parent.width / 2
+              width: (parent.width - parent.spacing) / 2
               height: parent.height
-              clip: true
+              spacing: root.contentSpacing
+
+              Text {
+                width: parent.width
+                height: root.countHeaderHeight
+                leftPadding: Style.space(4)
+                text: root.historyStatus === "ok" ? ClipboardHistory.entryCountLabel(displayModel.count, root.matchCount) : ""
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.letterSpacing: root.captionLetterSpacing
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+              }
 
               ListView {
                 id: resultList
-                anchors.fill: parent
-                anchors.rightMargin: root.contentMargin
+                width: parent.width
+                height: Math.max(0, parent.height - root.countHeaderHeight - parent.spacing)
                 model: displayModel
                 clip: true
                 spacing: Style.space(4)
@@ -1472,56 +1628,84 @@ Item {
 
                   width: ListView.view.width
                   height: root.rowHeight
-                  radius: root.cornerRadius
+                  radius: root.innerRadius
                   color: hasCursor ? root.selectedBackground : "transparent"
 
                   Row {
                     anchors.fill: parent
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(14)
                     anchors.topMargin: Style.space(8)
                     anchors.bottomMargin: Style.space(8)
-                    spacing: Style.space(10)
+                    spacing: Style.space(12)
 
-                    Rectangle {
-                      id: typeFrame
+                    Item {
+                      id: avatar
                       anchors.verticalCenter: parent.verticalCenter
-                      width: Math.min(parent.height, Style.space(42))
+                      width: Math.min(parent.height, Style.space(40))
                       height: width
-                      radius: Math.max(Style.space(5), root.cornerRadius)
-                      color: Util.alpha(row.contentColor, 0.055)
-                      border.width: Style.normalBorderWidth
-                      border.color: Util.alpha(row.contentColor, 0.12)
 
-                      OpticalGlyph {
+                      readonly property bool isColor: row.colorHex.length > 0
+                      readonly property bool pictured: thumbnail.status === Image.Ready
+
+                      Rectangle {
                         anchors.fill: parent
-                        visible: row.colorHex.length === 0 && thumbnail.status !== Image.Ready
-                        text: row.previewImage ? "󰋩" : (row.entryType === "link" ? "󰌷" : (row.entryType === "file" ? "󰉋" : "󰈙"))
-                        fontFamily: root.fontFamily
-                        fontSize: Style.space(21)
+                        visible: !avatar.isColor && !avatar.pictured
+                        radius: width / 2
+                        color: Util.alpha(row.contentColor, 0.08)
+                      }
+
+                      HugeIcon {
+                        anchors.centerIn: parent
+                        width: Math.round(parent.width * 0.45)
+                        height: width
+                        visible: !avatar.isColor && !avatar.pictured
+                        name: row.previewImage ? "image" : (row.entryType === "link" ? "link" : (row.entryType === "file" ? "folder" : "text"))
                         color: row.contentColor
-                        opacity: 0.8
+                        opacity: 0.85
                       }
 
                       Image {
                         id: thumbnail
                         anchors.fill: parent
-                        anchors.margins: Style.space(3)
-                        visible: status === Image.Ready
-                        source: row.colorHex.length === 0 ? row.previewImage : ""
-                        sourceSize.width: Math.max(1, width)
-                        sourceSize.height: Math.max(1, height)
-                        fillMode: Image.PreserveAspectFit
+                        visible: false
+                        source: avatar.isColor ? "" : row.previewImage
+                        sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
+                        sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
+                        fillMode: Image.PreserveAspectCrop
                         asynchronous: true
                         smooth: true
                       }
 
+                      Item {
+                        id: avatarMask
+                        anchors.fill: parent
+                        visible: false
+                        layer.enabled: avatar.pictured
+
+                        Rectangle {
+                          anchors.fill: parent
+                          radius: width / 2
+                          color: "black"
+                        }
+                      }
+
+                      Loader {
+                        anchors.fill: parent
+                        active: avatar.pictured
+                        sourceComponent: MultiEffect {
+                          source: thumbnail
+                          maskEnabled: true
+                          maskSource: avatarMask
+                          maskThresholdMin: 0.5
+                          maskSpreadAtMin: 1.0
+                        }
+                      }
+
                       ColorSwatch {
-                        anchors.centerIn: parent
-                        visible: row.colorHex.length > 0
-                        width: Math.max(1, parent.width - Style.space(16))
-                        height: width
-                        cornerRadius: Style.space(4)
+                        anchors.fill: parent
+                        visible: avatar.isColor
+                        cornerRadius: width / 2
                         borderWidth: 0
                         value: row.swatchColor
                       }
@@ -1529,7 +1713,7 @@ Item {
 
                     Column {
                       anchors.verticalCenter: parent.verticalCenter
-                      width: Math.max(0, parent.width - typeFrame.width - parent.spacing)
+                      width: Math.max(0, parent.width - avatar.width - ordinal.width - parent.spacing * 2)
                       spacing: Style.space(3)
 
                       Text {
@@ -1555,6 +1739,18 @@ Item {
                         textFormat: Text.PlainText
                       }
                     }
+
+                    Text {
+                      id: ordinal
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.ceil(ordinalMetrics.advanceWidth)
+                      text: (row.index < 9 ? "0" : "") + (row.index + 1)
+                      textFormat: Text.PlainText
+                      color: row.contentColor
+                      opacity: row.hasCursor ? 0.7 : 0.35
+                      font: ordinalMetrics.font
+                      horizontalAlignment: Text.AlignRight
+                    }
                   }
 
                   MouseArea {
@@ -1572,60 +1768,103 @@ Item {
               }
             }
 
-            Item {
+            Rectangle {
               id: previewPane
-              width: parent.width - resultsPane.width
+              width: parent.width - resultsPane.width - parent.spacing
               height: parent.height
-              clip: true
+              visible: displayModel.count > 0
+              radius: root.innerRadius
+              color: Util.alpha(root.foreground, 0.035)
+              border.width: Style.normalBorderWidth
+              border.color: Util.alpha(root.border, 0.22)
 
+              readonly property real padding: Style.space(16)
               property var activeRow: displayModel.count > 0 && root.selectedIndex >= 0 && root.selectedIndex < displayModel.count ? displayModel.get(root.selectedIndex) : null
 
-              Rectangle {
+              Text {
+                id: previewCaption
                 anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.top: parent.top
+                anchors.margins: previewPane.padding
+                text: previewPane.activeRow
+                  ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.matchCount)
+                  : ""
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.letterSpacing: root.captionLetterSpacing
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: previewDetails
+                anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                width: Style.normalBorderWidth
-                color: Util.alpha(root.border, 0.28)
+                anchors.margins: previewPane.padding
+                text: previewPane.activeRow ? previewPane.activeRow.subtitle : ""
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: 0.6
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
               }
 
-              Flickable {
-                id: compactTextScroll
-                visible: previewPane.activeRow && !previewPane.activeRow.previewImage && !previewPane.activeRow.colorHex
-                anchors.fill: parent
-                anchors.leftMargin: root.contentMargin
+              Item {
+                id: previewBody
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: previewCaption.bottom
+                anchors.bottom: previewDetails.top
+                anchors.leftMargin: previewPane.padding
+                anchors.rightMargin: previewPane.padding
+                anchors.topMargin: Style.space(12)
+                anchors.bottomMargin: Style.space(12)
                 clip: true
-                contentWidth: width
-                contentHeight: Math.max(height, compactPreviewText.implicitHeight)
-                boundsBehavior: Flickable.StopAtBounds
 
-                Text {
-                  id: compactPreviewText
-                  width: compactTextScroll.width
-                  text: previewPane.activeRow ? previewPane.activeRow.fullText : ""
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  wrapMode: Text.WrapAnywhere
-                  textFormat: Text.PlainText
+                Flickable {
+                  id: compactTextScroll
+                  visible: previewPane.activeRow && !previewPane.activeRow.previewImage && !previewPane.activeRow.colorHex
+                  anchors.fill: parent
+                  clip: true
+                  contentWidth: width
+                  contentHeight: Math.max(height, compactPreviewText.implicitHeight)
+                  boundsBehavior: Flickable.StopAtBounds
+
+                  Text {
+                    id: compactPreviewText
+                    width: compactTextScroll.width
+                    text: previewPane.activeRow ? previewPane.activeRow.fullText : ""
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.title
+                    wrapMode: Text.WrapAnywhere
+                    textFormat: Text.PlainText
+                  }
                 }
-              }
 
-              Image {
-                visible: previewPane.activeRow && previewPane.activeRow.previewImage
-                anchors.fill: parent
-                anchors.leftMargin: root.contentMargin
-                source: previewPane.activeRow ? previewPane.activeRow.previewImage : ""
-                sourceSize.width: Math.max(1, root.cardWidth)
-                sourceSize.height: Math.max(1, root.cardHeight)
-                fillMode: Image.PreserveAspectFit
-                asynchronous: true
-                smooth: true
-              }
+                Image {
+                  visible: previewPane.activeRow && previewPane.activeRow.previewImage
+                  anchors.fill: parent
+                  source: previewPane.activeRow ? previewPane.activeRow.previewImage : ""
+                  sourceSize.width: Math.max(1, root.cardWidth)
+                  sourceSize.height: Math.max(1, root.cardHeight)
+                  fillMode: Image.PreserveAspectFit
+                  asynchronous: true
+                  smooth: true
+                }
 
-              ColorPreview {
-                visible: previewPane.activeRow && previewPane.activeRow.colorHex.length > 0
-                anchors.centerIn: parent
-                value: previewPane.activeRow
+                ColorPreview {
+                  visible: previewPane.activeRow && previewPane.activeRow.colorHex.length > 0
+                  anchors.centerIn: parent
+                  value: previewPane.activeRow
+                  swatchSize: Math.min(Style.space(170), previewBody.width * 0.6,
+                    previewBody.height - Style.font.heading - Style.font.caption * 2 - Style.space(12) * 3 - Style.space(12))
+                }
               }
             }
           }
@@ -1635,14 +1874,13 @@ Item {
             spacing: Style.space(8)
             visible: displayModel.count === 0
 
-            Text {
-              text: "󰅌"
+            HugeIcon {
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Style.font.displayLarge
+              height: width
+              name: "clipboard"
               color: root.selectedText
               opacity: 0.8
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.displayLarge
-              horizontalAlignment: Text.AlignHCenter
-              width: parent.width
             }
 
             Text {
@@ -1808,7 +2046,7 @@ Item {
           anchors.top: editorTitle.bottom
           anchors.bottom: editorErrorText.top
           color: Util.alpha(root.foreground, 0.035)
-          radius: root.cornerRadius
+          radius: root.innerRadius
           border.width: Style.normalBorderWidth
           border.color: Util.alpha(root.border, 0.5)
 
@@ -1919,6 +2157,7 @@ Item {
         fontSize: Style.font.caption
         horizontalPadding: Style.space(10)
         verticalPadding: Style.space(2)
+        radius: Math.min(height / 2, root.innerRadius)
         onClicked: root.toggleActions()
       }
 
@@ -1947,22 +2186,21 @@ Item {
           id: actionsCard
           readonly property real actionHeight: Math.max(Style.space(36), Style.font.caption + Style.space(16))
           readonly property real separatorHeight: Style.space(8)
-          readonly property bool hasSeparator: root.matchingActions.length > 1
-            && root.matchingActions[root.matchingActions.length - 1].destructive === true
           readonly property real maximumHeight: Math.max(0, card.height - anchors.bottomMargin - card.contentTopInset)
           width: Math.max(0, Math.min(Style.space(430), parent.width - root.contentMargin * 2))
+          // Fixed size for every entry and query: room for eight actions plus the
+          // destructive separator, so filtering never moves or resizes the card.
           height: Math.min(maximumHeight,
             contentTopInset + contentBottomInset + actionsHeading.height
               + actionsSearchFrame.height + root.contentSpacing * 2
-              + Math.max(actionHeight, Math.min(8, root.matchingActions.length) * actionHeight
-                + (hasSeparator && root.matchingActions.length <= 8 ? separatorHeight : 0)))
+              + 8 * actionHeight + separatorHeight)
           anchors.right: parent.right
           anchors.bottom: parent.bottom
           anchors.rightMargin: card.contentRightInset
           anchors.bottomMargin: card.contentBottomInset + root.footerHeight + root.contentSpacing
           color: root.background
           borderSpec: root.borderSpec
-          radius: root.cornerRadius
+          radius: root.innerRadius
           padding: root.contentMargin
 
           MouseArea {
@@ -2003,7 +2241,7 @@ Item {
               color: Util.alpha(root.foreground, 0.035)
               border.width: Style.normalBorderWidth
               border.color: root.border
-              radius: root.cornerRadius
+              radius: Math.min(height / 2, root.innerRadius)
 
               TextInput {
                 id: actionsSearch
@@ -2113,6 +2351,7 @@ Item {
                   fontSize: Style.font.caption
                   horizontalPadding: Style.space(10)
                   verticalPadding: Style.space(4)
+                  radius: Math.min(height / 2, root.innerRadius)
                   onClicked: root.executeAction(actionRow.index)
 
                   Text {

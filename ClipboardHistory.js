@@ -622,6 +622,15 @@ function prepareRows(history) {
   return rows
 }
 
+function rowMatches(row, needle, filter) {
+  if (needle && row.searchText.indexOf(needle) < 0) return false
+  if (filter === "colors" && !row.color) return false
+  if (filter === "links" && row.entryType !== "link") return false
+  if (filter === "images" && !row.previewImage) return false
+  if (filter === "text" && (row.previewImage || row.color || row.entryType === "link")) return false
+  return true
+}
+
 function displayRows(preparedRows, query, limit, typeFilter) {
   var values = Array.isArray(preparedRows) ? preparedRows : []
   var needle = String(query || "").trim().toLowerCase()
@@ -634,15 +643,38 @@ function displayRows(preparedRows, query, limit, typeFilter) {
   var rows = []
   for (var i = 0; i < values.length; i++) {
     var row = values[i]
-    if (needle && row.searchText.indexOf(needle) < 0) continue
-    if (filter === "colors" && !row.color) continue
-    if (filter === "links" && row.entryType !== "link") continue
-    if (filter === "images" && !row.previewImage) continue
-    if (filter === "text" && (row.previewImage || row.color || row.entryType === "link")) continue
+    if (!rowMatches(row, needle, filter)) continue
     rows.push(row)
     if (rows.length >= max) break
   }
   return rows
+}
+
+// Full match count for the same query and filter, independent of the display limit.
+function matchCount(preparedRows, query, typeFilter) {
+  var values = Array.isArray(preparedRows) ? preparedRows : []
+  var needle = String(query || "").trim().toLowerCase()
+  var filter = normalizedTypeFilter(typeFilter)
+  var count = 0
+  for (var i = 0; i < values.length; i++) {
+    if (rowMatches(values[i], needle, filter)) count++
+  }
+  return count
+}
+
+function entryCountLabel(shown, total) {
+  var count = Math.max(0, Math.floor(Number(total) || 0))
+  var visible = Math.max(0, Math.min(count, Math.floor(Number(shown) || 0)))
+  var noun = count === 1 ? " ENTRY" : " ENTRIES"
+  return visible < count ? visible + " OF " + count + noun : count + noun
+}
+
+var entryTypeLabels = { text: "TEXT", oversized: "TEXT", link: "LINK", color: "COLOR", image: "IMAGE", file: "FILE" }
+
+function previewCaption(entryType, position, total) {
+  var label = Object.prototype.hasOwnProperty.call(entryTypeLabels, entryType) ? entryTypeLabels[entryType] : "TEXT"
+  return label + " · " + Math.max(0, Math.floor(Number(position) || 0))
+    + " OF " + Math.max(0, Math.floor(Number(total) || 0))
 }
 
 function actionTextMatches(text, term) {
@@ -846,6 +878,9 @@ if (typeof module !== "undefined") {
     fullText: fullText,
     prepareRows: prepareRows,
     displayRows: displayRows,
+    matchCount: matchCount,
+    entryCountLabel: entryCountLabel,
+    previewCaption: previewCaption,
     entryText: entryText,
     textPreview: textPreview
   }

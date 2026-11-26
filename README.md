@@ -41,10 +41,12 @@ Smooth wheel/touchpad scrolling is unchanged, without row stepping or snapping.
 The viewport fits whole rows, but partial rows can still appear at intermediate
 scroll offsets.
 
-Type icons, small color swatches, and image thumbnails share rounded frames.
-Images keep their original corners with a small inset, retain their aspect ratio,
-and keep the same text alignment.
-List color swatches rely on the shared frame rather than a separate colored outline.
+The search field holds the query and the filter pills; a caption above the list
+shows the full match count (`60 OF 85 ENTRIES` when the display is capped). Rows
+show a circular avatar (a type icon, the color itself, or a center-cropped image
+thumbnail) and their display position. The preview sits in its own card with a
+`TYPE · i OF n` caption and the row details at the bottom. Frames inside the card
+follow the window's corner rounding, so a square window keeps square frames.
 
 Subtitles show full word/line counts for retained text and colors, file counts
 and a shared directory when available, link domains, or image MIME. Words are whitespace-delimited;
@@ -286,6 +288,13 @@ The stock Omarchy clipboard
 [implementation](https://github.com/basecamp/omarchy/tree/quattro/shell/plugins/clipboard)
 is MIT-licensed; `LICENSE` retains its upstream copyright notice.
 
+### Third-party notices
+
+The interface icons in `Icons.js` are from
+[Hugeicons](https://hugeicons.com) free stroke-rounded icons
+(`@hugeicons/core-free-icons`), MIT License, Copyright (c) 2025 Hugeicons.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Bundled Hugeicons path data in `Icons.js` remains under its own
+MIT license; see [Third-party notices](#third-party-notices).

@@ -2,6 +2,16 @@
 
 const assert = require("node:assert/strict");
 const history = require("../ClipboardHistory.js");
+const icons = require("../Icons.js");
+
+// Clipboard.qml's HugeIcon draws at most four paths on the shared 24-unit grid.
+assert.equal(icons.viewBox, 24);
+assert.equal(icons.strokeWidth, 1.5);
+for (const name of ["search", "pin", "text", "link", "image", "color", "folder", "clipboard"]) {
+  const paths = icons.paths[name];
+  assert.ok(Array.isArray(paths) && paths.length >= 1 && paths.length <= 4, name);
+  for (const path of paths) assert.match(path, /^M[-0-9. ,A-Za-z]+$/, name);
+}
 
 function parsedEntries(values) {
   const result = history.parseHistory(JSON.stringify(values));
@@ -252,6 +262,37 @@ assert.deepEqual(
   history.displayRows(preparedEntries, "", 50, "text").map((row) => row.index),
   [1, 3],
 );
+
+// Match counts share the display predicate but ignore the display limit.
+for (const [query, filter] of [["", "all"], ["", "colors"], ["", "images"], ["", "text"], ["ordinary", "all"],
+  ["  ORDINARY ", "text"], ["missing", "all"], ["", "bogus"]]) {
+  assert.equal(
+    history.matchCount(preparedEntries, query, filter),
+    history.displayRows(preparedEntries, query, 1000, filter).length,
+    `${query}/${filter}`,
+  );
+}
+assert.equal(history.matchCount(preparedEntries, "", "all"), 4);
+assert.equal(history.matchCount(preparedEntries, "", "text"), 2);
+assert.equal(history.matchCount(null, "", "all"), 0);
+const manyPrepared = history.prepareRows(parsedEntries(
+  Array.from({ length: 85 }, (_, i) => ({ type: "text", text: `entry ${i}` })),
+));
+assert.equal(history.displayRows(manyPrepared, "", 60, "all").length, 60);
+assert.equal(history.matchCount(manyPrepared, "", "all"), 85);
+assert.equal(history.matchCount(manyPrepared, "entry 1", "all"), 11);
+assert.equal(history.matchCount(manyPrepared, "", "links"), 0);
+
+assert.equal(history.entryCountLabel(7, 7), "7 ENTRIES");
+assert.equal(history.entryCountLabel(60, 85), "60 OF 85 ENTRIES");
+assert.equal(history.entryCountLabel(1, 1), "1 ENTRY");
+assert.equal(history.entryCountLabel(0, 0), "0 ENTRIES");
+assert.equal(history.entryCountLabel(90, 85), "85 ENTRIES");
+assert.equal(history.previewCaption("image", 1, 7), "IMAGE · 1 OF 7");
+assert.equal(history.previewCaption("oversized", 3, 85), "TEXT · 3 OF 85");
+assert.equal(history.previewCaption("link", 2, 2), "LINK · 2 OF 2");
+assert.equal(history.previewCaption("unknown", 1, 1), "TEXT · 1 OF 1");
+assert.equal(history.previewCaption("constructor", 1, 1), "TEXT · 1 OF 1");
 
 const originalLink = " \thttps://EXAMPLE.com/Docs?q=clipboard#section\n";
 const linkEntries = parsedEntries([
