@@ -10,7 +10,6 @@ command_fds=()
 event_fds=()
 editor_paths=()
 editor_directories=()
-app_ids=()
 
 cleanup() {
   local status=$?
@@ -158,23 +157,12 @@ expect_original
 # The fake controls only the editor boundary. All duplication, publication,
 # permissions, waiting, signal handling, and cleanup use the real worker/coreutils.
 mkdir -- "$scratch/editor-bin"
-cat > "$scratch/editor-bin/tensaku" <<'CONTROLLED_EDITOR'
+cat > "$scratch/editor-bin/omasnap" <<'CONTROLLED_EDITOR'
 #!/usr/bin/env bash
 set -eu
-filename= output= app_id=
-while (( $# )); do
-  case $1 in
-    --filename) filename=$2; shift 2 ;;
-    --output-filename) output=$2; shift 2 ;;
-    --app-id) app_id=$2; shift 2 ;;
-    --actions-on-enter|--copy-command) shift 2 ;;
-    --save-after-copy) shift ;;
-    *) exit 2 ;;
-  esac
-done
+(( $# == 2 )) && [[ $1 == --file ]] || exit 2
+filename=$2
 printf '%s\n' "$filename" > "$CLIPBOARD_TEST_CONTROL/image"
-printf '%s\n' "$output" > "$CLIPBOARD_TEST_CONTROL/output"
-printf '%s\n' "$app_id" > "$CLIPBOARD_TEST_CONTROL/app-id"
 printf 'controlled editor diagnostic\n'
 if [[ ${CLIPBOARD_TEST_IMMEDIATE:-0} == 1 ]]; then exit 0; fi
 exec {commands}<> "$CLIPBOARD_TEST_CONTROL/commands"
@@ -185,14 +173,15 @@ printf 'ready\n' >&"$events"
 while :; do
   if ! IFS= read -r command <&"$commands"; then continue; fi
   case $command in
-    save) printf 'edited duplicate\0\377\n' > "$output"; printf 'saved\n' >&"$events" ;;
+    # Omasnap saves a new PNG in the screenshot folder, never over its input.
+    save) printf 'edited capture\0\377\n' > "$CLIPBOARD_TEST_CONTROL/saved.png"; printf 'saved\n' >&"$events" ;;
     succeed) exit 0 ;;
     fail) exit 37 ;;
     *) exit 2 ;;
   esac
 done
 CONTROLLED_EDITOR
-chmod 700 -- "$scratch/editor-bin/tensaku"
+chmod 700 -- "$scratch/editor-bin/omasnap"
 
 mkdir -- "$scratch/invalid-suffix"
 expect_failure 1 env PATH="$scratch/editor-bin:$PATH" CLIPBOARD_TEST_CONTROL="$scratch/invalid-suffix" CLIPBOARD_TEST_IMMEDIATE=1 bash "$worker" edit "$source" 'png/../../outside'
@@ -221,7 +210,7 @@ expect_event() {
 }
 
 start_editor() {
-  local index=$1 commands events image output app_id
+  local index=$1 commands events image
   local control=$scratch/editor-$index
   mkdir -- "$control"
   mkfifo -- "$control/commands" "$control/events"
@@ -233,16 +222,12 @@ start_editor() {
   worker_pids[$index]=$!
   expect_event "$index" ready
   IFS= read -r image < "$control/image"
-  IFS= read -r output < "$control/output"
-  IFS= read -r app_id < "$control/app-id"
   editor_paths[$index]=$image
   editor_directories[$index]=${image%/*}
-  app_ids[$index]=$app_id
-  [[ $image == "$output" && $image != "$source" && ! $image -ef $source ]] || fail 'The editor was not isolated from the original.'
+  [[ $image != "$source" && ! $image -ef $source ]] || fail 'The editor was not isolated from the original.'
   cmp -- "$source" "$image" || fail 'The editor did not receive a complete byte duplicate.'
   [[ $(stat -c '%a' -- "$image") == 600 ]] || fail 'Editor duplicate must be private and writable, even for read-only originals.'
   [[ $(stat -c '%a' -- "${image%/*}") == 700 ]] || fail 'Editor directory is not private.'
-  [[ $app_id == dev.tensaku.Tensaku.* && ${#app_id} -le 255 && $app_id =~ ^([A-Za-z_][A-Za-z0-9_-]*[.])+[A-Za-z_][A-Za-z0-9_-]*$ ]] || fail 'Editor identity is not a valid distinct Tensaku application ID.'
   [[ ! -s $control/stdout ]] || fail 'The worker emitted success before the editor exited.'
 }
 
@@ -265,11 +250,12 @@ finish_editor() {
 
 start_editor 0
 start_editor 1
-[[ ${app_ids[0]} != "${app_ids[1]}" && ${editor_paths[0]} != "${editor_paths[1]}" ]] || fail 'Concurrent editor sessions share an identity or file.'
+[[ ${editor_paths[0]} != "${editor_paths[1]}" ]] || fail 'Concurrent editor sessions share a file.'
 printf 'save\n' >&"${command_fds[0]}"
 expect_event 0 saved
-printf 'edited duplicate\0\377\n' > "$scratch/edited-expected"
-cmp -- "$scratch/edited-expected" "${editor_paths[0]}" || fail 'Saving did not update the private duplicate.'
+printf 'edited capture\0\377\n' > "$scratch/edited-expected"
+cmp -- "$scratch/edited-expected" "$scratch/editor-0/saved.png" || fail 'Saving did not produce the edited capture.'
+cmp -- "$source" "${editor_paths[0]}" || fail 'Saving changed the private duplicate.'
 expect_original
 
 kill -TERM -- "${worker_pids[0]}"

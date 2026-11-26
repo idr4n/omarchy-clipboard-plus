@@ -58,7 +58,7 @@ current draft.
 | Content | Actions in this feature |
 | --- | --- |
 | Color | Copy as HEX; Copy as RGB(A); Copy as HSL(A); Edit color expression; Pick a color from screen |
-| Image capture or a single copied image file | Edit a copy in Tensaku; Copy image path; Open containing folder; Save a copy as |
+| Image capture or a single copied image file | Edit in Omasnap; Copy image path; Open containing folder; Save a copy as |
 | Standalone link | Open in browser; Copy domain |
 | Text | The transformations below, plus existing edit/copy/paste actions |
 
@@ -134,10 +134,10 @@ show an error; never silently truncate.
   Atomic no-replacement publication requires anonymous temporary files
   (`O_TMPFILE`) and filesystem hard links. Unsupported filesystems fail visibly;
   do not add a potentially replacing fallback.
-- The inspected `tensaku-edit` wrapper saves back to its input path. Edit a copy
-  must first duplicate the image into a private, process-owned temporary directory
-  and launch Tensaku on that duplicate, never the original. Use a distinct editor
-  application ID so the tracked child owns this editing session. Copying an edited
+- Omarchy replaced Tensaku with Omasnap (2026-11-26). Editing still duplicates the
+  image into a private, process-owned temporary directory and runs
+  `omasnap --file` on that duplicate, never the original; `--file` runs the editor
+  in that child process, and its Save writes a new PNG to the screenshot folder. Copying an edited
   image goes through the editor/stock capture workflow, not custom history insertion.
   Keep the duplicate until the editor exits, then remove only that action's files.
   Releasing the clipboard overlay must not delete an image still used by the editor.
@@ -178,7 +178,7 @@ query matching and text transformations for reuse by the UI and model tests.
 Reuse the editor's accepted-text and confirmed-write behavior for derived copies
 rather than duplicating its state machine. QtQuick.Dialogs is an additional QML
 import from the already installed Qt stack, not a new runtime package.
-`ClipboardFiles.sh` owns checked file operations and private Tensaku duplicate
+`ClipboardFiles.sh` owns checked file operations and private Omasnap duplicate
 lifetimes. It delegates saved copies to `ClipboardCopy.py`, using the system
 Python standard library to hold the source, destination directory, and anonymous
 staging file open through atomic no-overwrite publication. QML invokes fixed

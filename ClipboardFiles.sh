@@ -2,7 +2,7 @@
 
 # This worker owns only its private editor duplicate; a saved copy is staged in an
 # anonymous inode that needs no cleanup. In particular, an interrupted wait is not
-# evidence that Tensaku has stopped using its image.
+# evidence that Omasnap has stopped using its image.
 set -u
 umask 077
 
@@ -63,7 +63,7 @@ finish() {
     wait_for_editor
     editor_status=$?
     if (( editor_status != 0 )); then
-      printf 'Clipboard files: Tensaku exited with status %s.\n' "$editor_status" >&2
+      printf 'Clipboard files: Omasnap exited with status %s.\n' "$editor_status" >&2
       if (( status == 0 )); then
         status=$editor_status
       fi
@@ -152,9 +152,10 @@ case $1 in
       png|jpg|jpeg|webp|gif|bmp|tif|tiff) suffix=$3 ;;
       *) fail 'Unsupported image suffix.' ;;
     esac
-    command -v tensaku >/dev/null 2>&1 || fail 'Tensaku is unavailable.' 127
-    # A fixed ASCII template avoids Tensaku's output-filename date/tilde expansion
-    # interpreting a user-controlled source filename or TMPDIR as a format string.
+    command -v omasnap >/dev/null 2>&1 || fail 'Omasnap is unavailable.' 127
+    # Omasnap never receives the original: it edits a private duplicate under a fixed
+    # ASCII name. Its Save writes a new timestamped PNG to the screenshot folder and
+    # Copy uses the clipboard, so the duplicate is only an input and is removed on exit.
     editor_directory=$(mktemp --directory -- /tmp/clipboard-plus.XXXXXXXXXX) || fail 'Unable to create a private image directory.'
     editor_file=$editor_directory/image.$suffix
     abort_if_interrupted
@@ -162,13 +163,9 @@ case $1 in
     : > "$editor_file" || fail 'Unable to create a private image.'
     cp --no-target-directory -- "$source" "$editor_file" 2>/dev/null || fail 'Unable to copy the source image.'
     abort_if_interrupted
-    tensaku \
-      --app-id "dev.tensaku.Tensaku.clipboardplus.p$$.s${editor_directory##*.}" \
-      --filename "$editor_file" \
-      --output-filename "$editor_file" \
-      --actions-on-enter save-to-clipboard \
-      --save-after-copy \
-      --copy-command wl-copy >&2 &
+    # --file runs the editor in this process (a running capture overlay is stopped),
+    # so waiting for this child covers the whole editing session.
+    omasnap --file "$editor_file" >&2 &
     editor_pid=$!
     # A signal can arrive between launching the child and recording its PID.
     if (( interrupted_status != 0 )); then

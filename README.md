@@ -21,7 +21,7 @@ helpers, so it does not start another `wl-paste` watcher or Quickshell process.
 - Edit, trim, deduplicate, sort, or change the case of text in a preview-first draft
 - Find contextual actions with `Ctrl+.` without changing the clipboard-history query
 - Copy colors as HEX, RGB(A), or HSL(A), or pick a screen color into a draft
-- Save an image copy or annotate a private duplicate in Tensaku
+- Save an image copy or annotate it in Omasnap without touching the original
 - Paste, copy, open, remove, or clear history entries from the keyboard
 - Follow the active Omarchy theme through the shell's shared UI components
 
@@ -99,7 +99,7 @@ all numeric or all percentages; modern space notation permits mixed channels.
 
 No extra packages or persistent background services are required. Screen color
 picking uses Omarchy's bundled `hyprpicker`; image editing uses its bundled
-Tensaku editor. Image saving uses the system Python 3 standard library.
+Omasnap annotator. Image saving uses the system Python 3 standard library.
 
 ## Install
 
@@ -154,7 +154,7 @@ The menu shows only applicable actions:
   color. The screen picker opens an editable draft without automatically copying.
 - **Links:** open in the browser or copy the domain.
 - **Images and single copied image files:** copy the image path, open its folder,
-  save an image copy, or edit a private copy in Tensaku.
+  save an image copy, or edit it in Omasnap.
 - **Common:** Paste, Copy, Edit text where supported, and a separated Remove
   entry action. Oversized text retains only Paste, Copy, and Remove. File-URI lists
   and image paths are not treated as prose for transformations.
@@ -178,8 +178,8 @@ Source-entry menus close when history is replaced or a reload/write starts, so a
 stale menu cannot act on a different entry.
 
 Saving an image uses a local file dialog, retains its image extension, and never
-replaces an existing file. Tensaku receives a private duplicate, not the original;
-Enter exports through its normal clipboard workflow. Closing Clipboard Plus
+replaces an existing file. Omasnap receives a private duplicate, not the original;
+its Copy and Save work as usual (Save writes a new PNG to the screenshot folder). Closing Clipboard Plus
 does not remove a duplicate still in use. Each editor session retains its own
 file until that editor exits, then cleans up only that session's temporary files.
 Picker, file-dialog, and editor actions release the overlay's keyboard grab.
@@ -188,7 +188,7 @@ Image-copy saves require filesystem support for anonymous temporary files
 (`O_TMPFILE`) and hard links for atomic no-overwrite publication. FAT/exFAT and
 some FUSE/network destinations cannot provide these; the action fails rather
 than falling back to a potentially replacing operation.
-Disabling/reloading the plugin or restarting the shell while Tensaku is open can
+Disabling/reloading the plugin or restarting the shell while Omasnap is open can
 kill its worker and leave the private copy behind. Close the editor first for
 normal cleanup; ordinary closing of the clipboard window remains safe.
 

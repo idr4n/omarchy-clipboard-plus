@@ -797,7 +797,7 @@ Item {
         catalog.push({ id: "copy-image-path", label: "Copy image path", aliases: ["filename location"] })
         catalog.push({ id: "open-folder", label: "Open containing folder", aliases: ["directory reveal file manager"] })
         catalog.push({ id: "save-image", label: "Save image copy as…", aliases: ["save as export duplicate"] })
-        catalog.push({ id: "edit-image", label: "Edit a copy in Tensaku", aliases: ["annotate screenshot editor"] })
+        catalog.push({ id: "edit-image", label: "Edit in Omasnap", aliases: ["annotate screenshot editor copy"] })
       }
       catalog.push({ id: "paste", label: "Paste", aliases: ["insert"], shortcut: "Enter" })
       catalog.push({ id: "copy", label: "Copy", aliases: ["copy only"], shortcut: "Shift+Enter" })
