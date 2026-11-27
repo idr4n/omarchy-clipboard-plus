@@ -57,7 +57,7 @@ image dimensions are not guessed.
 
 ## Filters and links
 
-Compact All, Text, Links, Images, and Colors pills sit below search. Click a pill
+Compact All, Text, Links, Images, and Colors pills sit inside the search field. Click a pill
 to change category without clearing the query or losing keyboard navigation.
 `Ctrl+T` cycles through that order; `Ctrl+Shift+T` cycles backward.
 `Ctrl+1` / `2` / `3` / `4` / `5` select All / Text / Links / Images / Colors.
@@ -179,9 +179,13 @@ stale menu cannot act on a different entry.
 
 Saving an image uses a local file dialog, retains its image extension, and never
 replaces an existing file. Omasnap receives a private duplicate, not the original;
-its Copy and Save work as usual (Save writes a new PNG to the screenshot folder). Closing Clipboard Plus
-does not remove a duplicate still in use. Each editor session retains its own
-file until that editor exits, then cleans up only that session's temporary files.
+its Copy and Save work as usual (Save writes a new PNG to the screenshot folder),
+and Clipboard Plus closes when the editor does so its preview stays usable.
+Omasnap runs one editor at a time: starting another edit closes the first, whose
+duplicate is then removed. Closing Clipboard Plus does not remove a duplicate
+still in use. Each session cleans up only its own temporary files. Omasnap keeps
+its own copy of edited images in its recent-captures shelf
+(`~/.local/state/omasnap/recent/`), outside Clipboard Plus's cleanup.
 Picker, file-dialog, and editor actions release the overlay's keyboard grab.
 
 Image-copy saves require filesystem support for anonymous temporary files

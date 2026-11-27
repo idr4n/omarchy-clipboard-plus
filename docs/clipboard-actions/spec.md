@@ -137,7 +137,11 @@ show an error; never silently truncate.
 - Omarchy replaced Tensaku with Omasnap (2026-11-26). Editing still duplicates the
   image into a private, process-owned temporary directory and runs
   `omasnap --file` on that duplicate, never the original; `--file` runs the editor
-  in that child process, and its Save writes a new PNG to the screenshot folder. Copying an edited
+  in that child process, and its Save writes a new PNG to the screenshot folder.
+  Omasnap is single-instance: a second edit stops the first editor, which exits
+  normally so its worker removes only its own duplicate. A successful editor exit
+  closes the overlay so Omasnap's floating preview or pin stays usable. Omasnap
+  keeps edited images in its own recents shelf (`~/.local/state/omasnap/recent/`). Copying an edited
   image goes through the editor/stock capture workflow, not custom history insertion.
   Keep the duplicate until the editor exits, then remove only that action's files.
   Releasing the clipboard overlay must not delete an image still used by the editor.

@@ -5,7 +5,6 @@ import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as NativeDialogs
 import QtQuick.Effects
-import QtQuick.Shapes
 import qs.Commons
 import qs.Ui
 import "ClipboardHistory.js" as ClipboardHistory
@@ -141,54 +140,42 @@ Item {
 
   onTypeFilterChanged: Qt.callLater(root.ensureActiveFilterVisible)
 
-  // Hugeicons stroke-rounded icon from Icons.js, drawn on its 24-unit grid and scaled to the item size.
-  // Icons.js icons have at most four paths (checked by tests/clipboard-history.js).
-  component HugeIcon: Shape {
+  // Hugeicons stroke-rounded icon from Icons.js, rendered as an SVG image on its 24-unit
+  // grid at the item's device-pixel size. An Image, unlike a Shape, is clipped by every
+  // clipping ancestor on all scene-graph backends, so partially visible rows stay inside
+  // the list.
+  component HugeIcon: Image {
     id: icon
     property string name: ""
     property color color: root.foreground
     property bool filled: false
-    readonly property var paths: Icons.paths[icon.name] || []
-    readonly property real unit: Math.max(0.001, Math.min(width, height) / Icons.viewBox)
-    readonly property real stroke: Math.max(1, Icons.strokeWidth * unit) / unit
 
-    implicitWidth: Style.font.heading
-    implicitHeight: implicitWidth
-    preferredRendererType: Shape.CurveRenderer
-    transform: Scale { xScale: icon.unit; yScale: icon.unit }
+    // Image derives its implicit size from the source, so the default size is explicit.
+    width: Style.font.heading
+    height: width
+    sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
+    sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
+    fillMode: Image.PreserveAspectFit
+    smooth: true
+    source: root.iconSource(icon.name, icon.color, icon.filled)
+  }
 
-    ShapePath {
-      strokeColor: icon.paths.length > 0 ? icon.color : "transparent"
-      strokeWidth: icon.stroke
-      fillColor: icon.filled && icon.paths.length > 0 ? icon.color : "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      PathSvg { path: icon.paths[0] || "" }
-    }
-    ShapePath {
-      strokeColor: icon.paths.length > 1 ? icon.color : "transparent"
-      strokeWidth: icon.stroke
-      fillColor: icon.filled && icon.paths.length > 1 ? icon.color : "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      PathSvg { path: icon.paths[1] || "" }
-    }
-    ShapePath {
-      strokeColor: icon.paths.length > 2 ? icon.color : "transparent"
-      strokeWidth: icon.stroke
-      fillColor: icon.filled && icon.paths.length > 2 ? icon.color : "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      PathSvg { path: icon.paths[2] || "" }
-    }
-    ShapePath {
-      strokeColor: icon.paths.length > 3 ? icon.color : "transparent"
-      strokeWidth: icon.stroke
-      fillColor: icon.filled && icon.paths.length > 3 ? icon.color : "transparent"
-      capStyle: ShapePath.RoundCap
-      joinStyle: ShapePath.RoundJoin
-      PathSvg { path: icon.paths[3] || "" }
-    }
+  // Inline SVG built only from the bundled, trusted Icons.js path data.
+  function iconSource(name, color, filled) {
+    var paths = Object.prototype.hasOwnProperty.call(Icons.paths, name) ? Icons.paths[name] : []
+    if (paths.length === 0) return ""
+    var paint = "rgb(" + Math.round(color.r * 255) + "," + Math.round(color.g * 255) + "," + Math.round(color.b * 255) + ")"
+    var alpha = Math.round(color.a * 1000) / 1000
+    var body = ""
+    for (var i = 0; i < paths.length; i++) body += '<path d="' + paths[i] + '"/>'
+    // A translucent color applies to the icon as a whole (group opacity), so a filled
+    // icon's overlapping fill and stroke are not composited twice.
+    if (alpha < 1) body = '<g opacity="' + alpha + '">' + body + "</g>"
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + Icons.viewBox + " " + Icons.viewBox + '"'
+      + ' fill="' + (filled ? paint : "none") + '"'
+      + ' stroke="' + paint + '" stroke-width="' + Icons.strokeWidth + '"'
+      + ' stroke-linecap="round" stroke-linejoin="round">' + body + "</svg>"
+    return "data:image/svg+xml;utf8," + encodeURIComponent(svg)
   }
 
   component FilterPill: Rectangle {
@@ -1014,7 +1001,8 @@ Item {
       saveImageDialog.selectedFile = Util.fileUrl(Quickshell.env("HOME") + "/Pictures/Clipboard image." + context.suffix)
       saveImageDialog.open()
     } else {
-      root.finishExternalAction(context, "", phase === "folder")
+      // Omasnap leaves a floating preview or pin after Save/Copy; do not cover it again.
+      root.finishExternalAction(context, "", phase === "folder" || phase === "editor")
     }
   }
 
@@ -1494,83 +1482,85 @@ Item {
         anchors.leftMargin: card.contentLeftInset
         spacing: root.contentSpacing
 
-        Rectangle {
-          id: searchField
+        // The search field plus the extra gap below it. A separate zero-height spacer
+        // would be skipped by Column together with its spacing when the theme's
+        // spacing alone already equals searchGap.
+        Item {
           width: parent.width
-          height: root.searchFieldHeight
-          radius: root.innerRadius
-          color: Util.alpha(root.foreground, 0.055)
+          height: root.searchFieldHeight + root.searchGap - root.contentSpacing
 
-          readonly property real inset: Math.max(Style.space(4), (height - filterBar.height) / 2)
+          Rectangle {
+            id: searchField
+            width: parent.width
+            height: root.searchFieldHeight
+            radius: root.innerRadius
+            color: Util.alpha(root.foreground, 0.055)
 
-          HugeIcon {
-            id: searchGlyph
-            anchors.left: parent.left
-            anchors.leftMargin: Style.space(14)
-            anchors.verticalCenter: parent.verticalCenter
-            width: Style.font.heading + Style.space(2)
-            height: width
-            name: "search"
-            color: root.foreground
-            opacity: 0.58
-          }
+            readonly property real inset: Math.max(Style.space(4), (height - filterBar.height) / 2)
 
-          Text {
-            anchors.left: searchGlyph.right
-            anchors.leftMargin: Style.space(10)
-            anchors.right: filterBar.left
-            anchors.rightMargin: Style.space(10)
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            text: root.filterText || "Search clipboard…"
-            textFormat: Text.PlainText
-            color: root.foreground
-            opacity: root.filterText ? 1 : 0.58
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-            elide: Text.ElideRight
-            verticalAlignment: Text.AlignVCenter
-          }
+            HugeIcon {
+              id: searchGlyph
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(14)
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.font.heading + Style.space(2)
+              height: width
+              name: "search"
+              color: root.foreground
+              opacity: 0.58
+            }
 
-          // Pills keep their full width until the query reaches its minimum, then flick.
-          Flickable {
-            id: filterBar
-            anchors.right: parent.right
-            anchors.rightMargin: searchField.inset
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.max(0, Math.min(filterPills.implicitWidth,
-              searchField.width - searchField.inset - searchGlyph.x - searchGlyph.width - Style.space(20) - Style.space(96)))
-            height: filterPills.implicitHeight
-            contentWidth: filterPills.implicitWidth
-            contentHeight: height
-            flickableDirection: Flickable.HorizontalFlick
-            boundsBehavior: Flickable.StopAtBounds
-            interactive: contentWidth > width
-            clip: true
-            onWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
-            onContentWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
+            Text {
+              anchors.left: searchGlyph.right
+              anchors.leftMargin: Style.space(10)
+              anchors.right: filterBar.left
+              anchors.rightMargin: Style.space(10)
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              text: root.filterText || "Search clipboard…"
+              textFormat: Text.PlainText
+              color: root.foreground
+              opacity: root.filterText ? 1 : 0.58
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading
+              elide: Text.ElideRight
+              verticalAlignment: Text.AlignVCenter
+            }
 
-            Row {
-              id: filterPills
-              spacing: Style.space(4)
+            // Pills keep their full width until the query reaches its minimum, then flick.
+            Flickable {
+              id: filterBar
+              anchors.right: parent.right
+              anchors.rightMargin: searchField.inset
+              anchors.verticalCenter: parent.verticalCenter
+              width: Math.max(0, Math.min(filterPills.implicitWidth,
+                searchField.width - searchField.inset - searchGlyph.x - searchGlyph.width - Style.space(20) - Style.space(96)))
+              height: filterPills.implicitHeight
+              contentWidth: filterPills.implicitWidth
+              contentHeight: height
+              flickableDirection: Flickable.HorizontalFlick
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: contentWidth > width
+              clip: true
+              onWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
+              onContentWidthChanged: Qt.callLater(root.ensureActiveFilterVisible)
 
-              Repeater {
-                id: filterRepeater
-                model: root.typeFilters
+              Row {
+                id: filterPills
+                spacing: Style.space(4)
 
-                FilterPill {
-                  required property string modelData
-                  filter: modelData
+                Repeater {
+                  id: filterRepeater
+                  model: root.typeFilters
+
+                  FilterPill {
+                    required property string modelData
+                    filter: modelData
+                  }
                 }
               }
             }
           }
-        }
-
-        // With the column spacing on both sides, this makes the gap below the search field equal searchGap.
-        Item {
-          width: parent.width
-          height: Math.max(0, root.searchGap - root.contentSpacing * 2)
         }
 
         Item {

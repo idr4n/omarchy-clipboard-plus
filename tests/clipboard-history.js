@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const history = require("../ClipboardHistory.js");
 const icons = require("../Icons.js");
 
-// Clipboard.qml's HugeIcon draws at most four paths on the shared 24-unit grid.
+// Clipboard.qml's HugeIcon renders these trusted paths as inline SVG on the shared
+// 24-unit grid, so path data must stay plain SVG path commands (no quotes or markup).
 assert.equal(icons.viewBox, 24);
 assert.equal(icons.strokeWidth, 1.5);
 for (const name of ["search", "pin", "text", "link", "image", "color", "folder", "clipboard"]) {

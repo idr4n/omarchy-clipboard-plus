@@ -1,7 +1,7 @@
 # Framed layout and pinned entries
 
-Status: decisions approved by the user on 2026-11-26; slice 1 (layout) in progress.
-Last updated: 2026-11-26
+Status: slice 1 (layout) committed 2026-11-26, review fixes committed 2026-11-27.
+Last updated: 2026-11-27
 Branch: `feat/layout-and-pins`
 
 ## What
