@@ -271,7 +271,7 @@ mkdir -p -- "${pins_file%/*}"
 HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || fail 'Reading an empty pins file failed.'
 [[ ! -s $scratch/stdout && ! -s $scratch/stderr ]] || fail 'An empty pins file must read as empty output.'
 rm -f -- "$pins_file"
-printf '{"version":1,"pins":[{"entry":{"type":"text","text":"first"},"pinnedAt":"t"}]}\n' > "$scratch/pins-first.json"
+printf '{"version":2,"items":[{"id":"i1","entry":{"type":"text","text":"first"},"savedAt":"t"}],"pinned":["i1"],"lists":[]}\n' > "$scratch/pins-first.json"
 HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
 cmp -- "$scratch/pins-first.json" "$pins_file" || fail 'Written pins differ from the input.'
 [[ $(stat -c '%a' -- "$pins_file") == 600 ]] || fail 'The pins file is not private.'
@@ -284,17 +284,24 @@ pin_state_children() {
 }
 pin_state_children
 head -c 4194304 /dev/zero | tr '\0' ' ' > "$scratch/pins-limit.json"
-printf '{"version":1,"pins":[]}' | dd of="$scratch/pins-limit.json" conv=notrunc status=none
+printf '{"version":2,"items":[],"pinned":[],"lists":[]}' | dd of="$scratch/pins-limit.json" conv=notrunc status=none
 HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-limit.json"
 cmp -- "$scratch/pins-limit.json" "$pins_file" || fail 'A pins file at the size limit was not written.'
 HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
-# Truncated, invalid, empty, and oversized input never replaces the file.
-printf '{"version":1,"pins":[{"entry":"cut' > "$scratch/pins-truncated.json"
+# Truncated, v1, wrong-version, incomplete-shape, empty, and oversized input never replaces the file.
+printf '{"version":2,"items":[{"id":"cut' > "$scratch/pins-truncated.json"
 printf '[]' > "$scratch/pins-array.json"
-printf '{"version":2,"pins":[]}' > "$scratch/pins-version.json"
+printf '{"version":1,"pins":[{"entry":{"type":"text","text":"v1"},"pinnedAt":"t"}]}\n' > "$scratch/pins-v1.json"
+printf '{"version":3,"items":[],"pinned":[],"lists":[]}\n' > "$scratch/pins-version.json"
+printf '{"version":2,"pinned":[],"lists":[]}\n' > "$scratch/pins-no-items.json"
+printf '{"version":2,"items":[],"lists":[]}\n' > "$scratch/pins-no-pinned.json"
+printf '{"version":2,"items":[],"pinned":[]}\n' > "$scratch/pins-no-lists.json"
+printf '{"version":2,"items":{},"pinned":[],"lists":[]}\n' > "$scratch/pins-bad-items.json"
+printf '{"version":2,"items":[],"pinned":{},"lists":[]}\n' > "$scratch/pins-bad-pinned.json"
+printf '{"version":2,"items":[],"pinned":[],"lists":{}}\n' > "$scratch/pins-bad-lists.json"
 : > "$scratch/pins-empty.json"
 { cat -- "$scratch/pins-limit.json"; printf ' '; } > "$scratch/pins-oversized.json"
-for input in truncated array version empty oversized; do
+for input in truncated array v1 version no-items no-pinned no-lists bad-items bad-pinned bad-lists empty oversized; do
   expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins < "$scratch/pins-$input.json"
   cmp -- "$scratch/pins-first.json" "$pins_file" || fail "A $input pins write replaced the file."
   pin_state_children
@@ -337,7 +344,7 @@ env HOME="$scratch/stop-home" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" w
   < "$scratch/pins-fifo" > /dev/null 2>&1 &
 writer=$!
 exec {pins_feed}> "$scratch/pins-fifo"
-printf '{"version": 1, ' >&"$pins_feed"
+printf '{"version": 2, ' >&"$pins_feed"
 staging=()
 for attempt in {1..50}; do
   staging=("$stop_state"/.clipboard-plus-pins.json.*)

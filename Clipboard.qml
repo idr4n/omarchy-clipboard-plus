@@ -44,15 +44,17 @@ Item {
   property bool historyReadPending: false
   property bool historyReadTimedOut: false
 
-  // Pins live in Clipboard Plus's own file; ClipboardFiles.sh owns its location.
+  // Pins and lists share Clipboard Plus's saved-item file; ClipboardFiles.sh owns its location.
   property string pinsImageDirectory: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-plus-pins"
-  property var pins: []
+  property var store: ClipboardHistory.emptyStore()
+  readonly property var pins: ClipboardHistory.storePins(root.store)
   property string pinsStatus: "loading"
   property string pinsError: ""
   property bool pinsBusy: false
   property bool pinsReadInFlight: false
   property bool pinsReadTimedOut: false
   property var pinsReadCallbacks: []
+  property var pendingImageReleases: []
   // The pin-action message currently shown in historyError, so it can be cleared
   // without touching unrelated history errors. A "pins unavailable" message clears
   // once pins are read successfully; other pin errors (a failed save) stay until the
@@ -1573,24 +1575,27 @@ Item {
     pinsReadWatchdog.stop()
     root.pinsReadInFlight = false
     var result
-    // Status 3 with no output: there is no pins file yet, so there are no pins.
-    if (!root.pinsReadTimedOut && exitCode === 3 && pinsReadOutput.data.byteLength === 0) result = { status: "ok", pins: [] }
-    else if (root.pinsReadTimedOut || exitCode !== 0) result = { status: "unreadable", pins: [] }
-    else if (pinsReadOutput.data.byteLength > ClipboardHistory.maxPinsFileBytes) result = { status: "oversized", pins: [] }
-    else result = ClipboardHistory.parsePins(pinsReadOutput.text)
+    // Status 3 with no output: there is no pins file yet, so the store is empty.
+    if (!root.pinsReadTimedOut && exitCode === 3 && pinsReadOutput.data.byteLength === 0)
+      result = { status: "ok", store: ClipboardHistory.emptyStore() }
+    else if (root.pinsReadTimedOut || exitCode !== 0)
+      result = { status: "unreadable", store: ClipboardHistory.emptyStore() }
+    else if (pinsReadOutput.data.byteLength > ClipboardHistory.maxPinsFileBytes)
+      result = { status: "oversized", store: ClipboardHistory.emptyStore() }
+    else result = ClipboardHistory.parseStore(pinsReadOutput.text)
     root.pinsStatus = result.status
     root.pinsError = result.status === "ok" ? "" : root.pinsStatusMessage(result.status)
     if (result.status === "ok") root.clearPinActionError(true)
-    root.setPins(result.status === "ok" ? result.pins : [])
+    root.setStore(result.status === "ok" ? result.store : ClipboardHistory.emptyStore())
     var callbacks = root.pinsReadCallbacks
     root.pinsReadCallbacks = []
     for (var i = 0; i < callbacks.length; i++) callbacks[i](result.status === "ok")
   }
 
   // Rebuild only after the assignment has completed, so every binding derived from
-  // pins (prepared rows, hidden keys) is current.
-  function setPins(next) {
-    root.pins = next
+  // the store (pins, prepared rows, hidden keys) is current.
+  function setStore(next) {
+    root.store = next
     root.invalidateEntryActions()
     if (root.renaming && ClipboardHistory.findPinByKey(root.pins, root.renamePinKey) < 0) root.cancelRename(true)
     if (root.opened) root.rebuildDisplay()
@@ -1640,12 +1645,12 @@ Item {
     return token.slice(0, 32)
   }
 
-  function writePins(next, onSuccess, onFailure) {
+  function writePins(nextStore, onSuccess, onFailure) {
     if (root.pinsActionBlocked()) {
       if (onFailure) onFailure()
       return
     }
-    var serialized = ClipboardHistory.serializePins(next)
+    var serialized = ClipboardHistory.serializeStore(nextStore)
     if (serialized.status !== "ok") {
       root.reportPinError(serialized.status === "oversized"
         ? "Pinned entries would exceed their size limit"
@@ -1667,8 +1672,11 @@ Item {
         return
       }
       root.clearPinActionError()
-      root.setPins(serialized.pins)
+      var previousStore = root.store
+      root.setStore(serialized.store)
       if (onSuccess) onSuccess()
+      var released = ClipboardHistory.releasedImagePaths(previousStore, serialized.store)
+      for (var i = 0; i < released.length; i++) root.releasePinnedImage(released[i])
     }, root.pinsJobTimeout)
   }
 
@@ -1693,18 +1701,36 @@ Item {
     root.pinActionErrorShown = false
   }
 
-  // Remove a private pinned-image copy that no pin references any more, judged only
-  // against pins confirmed from disk: an unreadable or unread pins file may still
+  // Remove a private pinned-image copy that no saved item references any more, judged
+  // only against a store confirmed from disk: an unreadable or unread file may still
   // reference the same content-named copy.
   function releasePinnedImage(path) {
-    if (!path || !root.validPinnedImagePath(path) || root.pinsStatus !== "ok" || root.pinsReadInFlight
-        || ClipboardHistory.pinImageReferenced(root.pins, path)) return
-    root.pinsBusy = true
-    root.runWorkerJob("unpin-image", [path], "", function(exitCode, output, errors) {
-      root.pinsBusy = false
-      if (exitCode !== 0 || output !== "ok\n")
-        root.reportPinError(root.jobError("Could not remove the pinned image copy", exitCode, errors))
-    }, root.pinsJobTimeout)
+    if (!path) return
+    if (root.pendingImageReleases.indexOf(path) < 0)
+      root.pendingImageReleases = root.pendingImageReleases.concat([path])
+    root.drainImageReleases()
+  }
+
+  function drainImageReleases() {
+    if (root.pinsBusy) return
+    if (root.pinsStatus !== "ok" || root.pinsReadInFlight) {
+      root.pendingImageReleases = []
+      return
+    }
+    while (root.pendingImageReleases.length > 0) {
+      var path = root.pendingImageReleases[0]
+      root.pendingImageReleases = root.pendingImageReleases.slice(1)
+      if (!path || !root.validPinnedImagePath(path) || ClipboardHistory.storeImageReferenced(root.store, path))
+        continue
+      root.pinsBusy = true
+      root.runWorkerJob("unpin-image", [path], "", function(exitCode, output, errors) {
+        root.pinsBusy = false
+        if (exitCode !== 0 || output !== "ok\n")
+          root.reportPinError(root.jobError("Could not remove the pinned image copy", exitCode, errors))
+        root.drainImageReleases()
+      }, root.pinsJobTimeout)
+      return
+    }
   }
 
   function togglePinAt(index, rename) {
@@ -1714,6 +1740,29 @@ Item {
     var row = displayModel.get(index)
     if (row.pinned && !rename) root.unpinPinIndex(row.pinIndex, false)
     else root.pinRow(row, rename)
+  }
+
+  function pinAddErrorMessage(status) {
+    if (status === "full") return "Pin limit reached (" + ClipboardHistory.maxPins + "); unpin an entry first"
+    if (status === "items-full")
+      return "Saved item limit reached (" + ClipboardHistory.maxSavedItems + "); remove a saved item first"
+    if (status === "duplicate") return "This entry is already pinned"
+    if (status === "oversized") return "Pinned entries would exceed their size limit"
+    return "Could not pin this entry"
+  }
+
+  function writePinnedStore(nextStore, copy, rename) {
+    var addedPins = ClipboardHistory.storePins(nextStore)
+    var key = addedPins.length > 0 ? ClipboardHistory.pinKey(addedPins[0]) : ""
+    root.writePins(nextStore, function() {
+      var found = root.selectPinKey(key)
+      // Rename only the visible new pin, and only when nothing else has taken over.
+      if (rename && found && root.opened && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
+          && !root.externalBusy && !root.previewExpanded)
+        root.startRename()
+    }, copy ? function() {
+      root.releasePinnedImage(copy)
+    } : null)
   }
 
   function pinRow(row, rename) {
@@ -1733,6 +1782,20 @@ Item {
     var entry = ClipboardHistory.normalizeEntry(root.history[row.historyIndex])
     if (!entry || entry.oversized) {
       root.reportPinError("Could not pin this entry")
+      return
+    }
+    var savedId = ClipboardHistory.findSavedItem(root.store, entry)
+    if (savedId) {
+      var pinned = ClipboardHistory.pinItem(root.store, savedId)
+      if (pinned.status !== "ok") {
+        root.reportPinError(root.pinAddErrorMessage(pinned.status))
+        return
+      }
+      root.writePinnedStore(pinned.store, "", rename)
+      return
+    }
+    if (root.store.items.length >= ClipboardHistory.maxSavedItems) {
+      root.reportPinError(root.pinAddErrorMessage("items-full"))
       return
     }
     if (entry.type !== "image") {
@@ -1761,29 +1824,16 @@ Item {
   }
 
   function addPinnedEntry(entry, sourcePath, copy, rename) {
-    var added = ClipboardHistory.addPin(root.pins, entry, {
-      pinnedAt: new Date().toISOString(),
+    var added = ClipboardHistory.pinEntry(root.store, entry, {
+      savedAt: new Date().toISOString(),
       sourcePath: sourcePath || undefined
     })
     if (added.status !== "ok") {
-      root.reportPinError(added.status === "full"
-        ? "Pin limit reached (" + ClipboardHistory.maxPins + "); unpin an entry first"
-        : added.status === "duplicate" ? "This entry is already pinned"
-        : added.status === "oversized" ? "Pinned entries would exceed their size limit"
-        : "Could not pin this entry")
+      root.reportPinError(root.pinAddErrorMessage(added.status))
       root.releasePinnedImage(copy)
       return
     }
-    var key = ClipboardHistory.pinKey(added.pins[0])
-    root.writePins(added.pins, function() {
-      var found = root.selectPinKey(key)
-      // Rename only the visible new pin, and only when nothing else has taken over.
-      if (rename && found && root.opened && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
-          && !root.externalBusy && !root.previewExpanded)
-        root.startRename()
-    }, function() {
-      root.releasePinnedImage(copy)
-    })
+    root.writePinnedStore(added.store, copy, rename)
   }
 
   function selectPinKey(key) {
@@ -1804,10 +1854,13 @@ Item {
     if (root.pinsActionBlocked()) return
     var pin = root.pins[index]
     if (!pin) return
-    var image = ClipboardHistory.pinImagePath(pin)
-    root.writePins(ClipboardHistory.removePinAt(root.pins, index), function() {
+    var unpinned = ClipboardHistory.unpinItem(root.store, pin.id)
+    if (unpinned.status !== "ok") {
+      root.reportPinError("Could not save pinned entries")
+      return
+    }
+    root.writePins(unpinned.store, function() {
       if (removeHistory) root.removeHistoryCopies(pin)
-      root.releasePinnedImage(image)
     }, null)
   }
 
@@ -1887,8 +1940,8 @@ Item {
     // Text equal to the default title stores no custom name.
     if (name === defaultTitle) name = ""
     if (name === String(pin.name || "")) return
-    var renamed = ClipboardHistory.renamePin(root.pins, index, name)
-    if (renamed.status === "ok") root.writePins(renamed.pins, null, null)
+    var renamed = ClipboardHistory.renameItem(root.store, pin.id, name)
+    if (renamed.status === "ok") root.writePins(renamed.store, null, null)
   }
 
   Component.onCompleted: {

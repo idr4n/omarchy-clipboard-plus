@@ -822,6 +822,20 @@ assert.equal(countTrimmed.truncated, true);
 assert.equal(countTrimmed.entries.length, history.maxHistoryEntries);
 assert.equal(countTrimmed.entries[0].text, "newest");
 
+// Store constants and removed v1 write helpers.
+assert.equal(history.storeFileVersion, 2);
+assert.equal(history.maxLists, 20);
+assert.equal(history.maxListItems, 100);
+assert.equal(history.maxSavedItems, 300);
+assert.equal(history.maxListNameLength, 40);
+assert.equal(history.reservedListName, "Clipboard");
+assert.equal(history.maxPins, 50);
+assert.equal(history.maxPinNameLength, 120);
+assert.equal(history.maxPinsFileBytes, history.maxHistoryFileBytes);
+for (const removedName of ["serializePins", "addPin", "removePinAt", "renamePin", "pinImageReferenced"]) {
+  assert.equal(history[removedName], undefined, removedName);
+}
+
 // Pin names: single line, control characters removed, trimmed, at most 120 code units.
 assert.equal(history.normalizePinName("  Deploy\r\nnotes\tv2\u2028end  "), "Deploy notes v2 end");
 assert.equal(history.normalizePinName("a\u0000b\u0007c\u007fd\u009fe\u001b[31m"), "abcde[31m");
@@ -833,35 +847,105 @@ assert.equal(history.normalizePinName("x".repeat(119) + "😀"), "x".repeat(119)
 assert.equal(history.normalizePinName("x".repeat(118) + " 😀"), "x".repeat(118));
 assert.equal(history.normalizePinName("<b>bold</b> &amp;"), "<b>bold</b> &amp;");
 
-const pinnedAt = "2026-11-26T12:00:00.000Z";
+// List names: same whitespace/control cleanup, trimmed, NEVER truncated; validated to 1..40 units.
+assert.equal(history.normalizeListName("  Deploy\r\nnotes\tv2\u2028end\u2029  "), "Deploy notes v2 end");
+assert.equal(history.normalizeListName("a\u0000b\u0007c\u007fd\u009fe\u001b[31m"), "abcde[31m");
+assert.equal(history.normalizeListName(" \t\r\n\u0085 "), "");
+assert.equal(history.normalizeListName(42), "");
+assert.equal(history.normalizeListName(null), "");
+assert.equal(history.normalizeListName("x".repeat(200)).length, 200);
+
+const savedAt = "2026-11-26T12:00:00.000Z";
+const createdAt = "2026-11-27T18:05:00.000Z";
 const imageHash = "a".repeat(64);
+const secondImageHash = "b".repeat(64);
+const thirdImageHash = "d".repeat(64);
 const imageSource = "/home/user/.local/state/omarchy/clipboard-images/capture.png";
 const imageCopy = "/home/user/.local/state/omarchy/clipboard-plus-pins/" + imageHash + ".png";
+const secondImageCopy = "/home/user/.local/state/omarchy/clipboard-plus-pins/" + secondImageHash + ".png";
+const thirdImageCopy = "/home/user/.local/state/omarchy/clipboard-plus-pins/" + thirdImageHash + ".png";
 const fileSource = "/home/user/Pictures/photo one.png";
 const fileUriText = "file:///home/user/Pictures/photo%20one.png";
 
-let pinList = [];
-let added = history.addPin(pinList, { type: "text", text: "alpha secret" }, { pinnedAt });
+function deepFreeze(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.keys(value)) deepFreeze(value[key]);
+  return value;
+}
+
+// List-name validation rules.
+{
+  let namedStore = history.emptyStore();
+  const created = history.createList(namedStore, "  Work\tItems ", { createdAt, id: "lwork" });
+  assert.equal(created.status, "ok");
+  assert.equal(created.listId, "lwork");
+  namedStore = created.store;
+  assert.equal(namedStore.lists[0].name, "Work Items");
+
+  assert.equal(history.listNameStatus(namedStore, ""), "name-empty");
+  assert.equal(history.listNameStatus(namedStore, " \t\r\n\u0000 "), "name-empty");
+  assert.equal(history.listNameStatus(namedStore, null), "name-empty");
+  assert.equal(history.listNameStatus(namedStore, 123), "name-empty");
+  assert.equal(history.listNameStatus(namedStore, "x".repeat(40)), "ok");
+  assert.equal(history.listNameStatus(namedStore, "  " + "x".repeat(40) + "\n"), "ok");
+  assert.equal(history.listNameStatus(namedStore, "x".repeat(41)), "name-too-long");
+  assert.equal(history.listNameStatus(namedStore, "Clipboard"), "name-reserved");
+  assert.equal(history.listNameStatus(namedStore, "clipboard"), "name-reserved");
+  assert.equal(history.listNameStatus(namedStore, "  CLIPBOARD\t "), "name-reserved");
+  assert.equal(history.listNameStatus(namedStore, "ClIpBoArD"), "name-reserved");
+  assert.equal(history.listNameStatus(namedStore, "work items"), "name-taken");
+  assert.equal(history.listNameStatus(namedStore, "  WORK\nITEMS "), "name-taken");
+  assert.equal(history.listNameStatus(namedStore, "work items", "lwork"), "ok");
+  assert.equal(history.listNameStatus(namedStore, "work items", "lother"), "name-taken");
+}
+
+// Pinning on the v2 store: newest first, name normalization, match keys, limits, and compatibility with pin helpers.
+let store = history.emptyStore();
+assert.deepEqual(store, { items: [], pinned: [], lists: [] });
+let added = history.pinEntry(store, { type: "text", text: "alpha secret" }, { savedAt, id: "ia1" });
 assert.equal(added.status, "ok");
-pinList = added.pins;
-added = history.addPin(pinList, { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
-  { pinnedAt, sourcePath: imageSource });
+assert.equal(added.itemId, "ia1");
+store = added.store;
+added = history.pinEntry(store, { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
+  { savedAt, sourcePath: imageSource, id: "ib2" });
 assert.equal(added.status, "ok");
-pinList = added.pins;
-added = history.addPin(pinList, { type: "text", text: fileUriText }, { pinnedAt, name: " Photo\n" });
+assert.equal(added.itemId, "ib2");
+store = added.store;
+added = history.pinEntry(store, { type: "text", text: fileUriText }, { savedAt, name: " Photo\n", id: "ic3" });
 assert.equal(added.status, "ok");
-pinList = added.pins;
-// Newest first; the name is normalized on the way in.
-assert.deepEqual(pinList.map((pin) => pin.entry.type), ["text", "image", "text"]);
+assert.equal(added.itemId, "ic3");
+store = added.store;
+
+let pinList = history.storePins(store);
+assert.deepEqual(pinList.map((pin) => [pin.id, pin.entry.type]), [["ic3", "text"], ["ib2", "image"], ["ia1", "text"]]);
 assert.equal(pinList[0].name, "Photo");
+assert.equal(pinList[0].savedAt, savedAt);
 assert.equal(pinList[2].entry.text, "alpha secret");
-// Duplicates match by entry key, a single file's path, or an image's original location.
-assert.equal(history.addPin(pinList, { type: "text", text: "alpha secret" }, { pinnedAt }).status, "duplicate");
-assert.equal(history.addPin(pinList, { type: "image", path: imageSource, mime: "image/png" }, { pinnedAt }).status, "duplicate");
-assert.equal(history.addPin(pinList, { type: "text", text: "file://" + fileSource.replace(" ", "%20") + "\n" }, { pinnedAt }).status,
-  "duplicate");
+
+// Duplicates match by entry key, a single file's path, an image's original location, or image content hash.
+assert.deepEqual(history.pinEntry(store, { type: "text", text: "alpha secret" }, { savedAt }),
+  { status: "duplicate", store, itemId: "" });
+assert.deepEqual(history.pinEntry(store, { type: "image", path: imageSource, mime: "image/png" }, { savedAt }),
+  { status: "duplicate", store, itemId: "" });
+assert.deepEqual(history.pinEntry(store,
+  { type: "image", path: "/elsewhere/clipboard-images/" + imageHash + ".png", mime: "image/png" }, { savedAt }),
+  { status: "duplicate", store, itemId: "" });
+assert.deepEqual(history.pinEntry(store, { type: "text", text: "file://" + fileSource.replace(" ", "%20") + "\n" }, { savedAt }),
+  { status: "duplicate", store, itemId: "" });
+
+assert.equal(history.findSavedItem(store, { type: "image", path: imageSource, mime: "image/png" }), "ib2");
+assert.equal(history.findSavedItem(store,
+  { type: "image", path: "/elsewhere/clipboard-images/" + imageHash + ".png", mime: "image/png" }), "ib2");
+assert.equal(history.findSavedItem(store,
+  { type: "image", path: "/elsewhere/clipboard-images/" + "c".repeat(64) + ".png", mime: "image/png" }), "");
+assert.equal(history.findSavedItem(store, "alpha secret"), "ia1");
+assert.equal(history.findSavedItem(store, "file://" + fileSource.replace(" ", "%20") + "\n"), "ic3");
+assert.equal(history.findSavedItem(store, "not saved"), "");
+assert.equal(history.findSavedItem(store, { type: "text", text: "", oversized: true, originalLength: 2000000 }), "");
+assert.equal(history.findSavedItem(null, "alpha secret"), "");
+
 assert.equal(history.findPinIndex(pinList, { type: "image", path: imageSource, mime: "image/png" }), 1);
-// Stock capture names images by content hash, so the same bytes captured again match the pin.
 assert.equal(history.findPinIndex(pinList,
   { type: "image", path: "/elsewhere/clipboard-images/" + imageHash + ".png", mime: "image/png" }), 1);
 assert.equal(history.findPinIndex(pinList,
@@ -870,89 +954,693 @@ assert.equal(history.findPinIndex(pinList, "alpha secret"), 2);
 assert.equal(history.findPinIndex(pinList, "not pinned"), -1);
 assert.equal(history.findPinByKey(pinList, "text:alpha secret"), 2);
 assert.equal(history.findPinByKey(pinList, ""), -1);
-// Oversized and placeholder entries cannot be pinned; their payload is not retained.
-assert.equal(history.addPin([], { type: "text", text: "x".repeat(history.maxEntryTextLength + 1) }, { pinnedAt }).status, "oversized");
-assert.equal(history.addPin([], { type: "text", text: "", oversized: true, originalLength: history.maxEntryTextLength + 1 },
-  { pinnedAt }).status, "invalid");
-assert.equal(history.addPin([], { type: "text", text: "  " }, { pinnedAt }).status, "invalid");
-assert.equal(history.addPin([], { type: "text", text: "no timestamp" }, {}).status, "invalid");
-// Only image pins carry a source path; a copied file URI stays a plain text payload.
-assert.equal(history.addPin([], { type: "text", text: "relative source" }, { pinnedAt, sourcePath: "/tmp/x.png" }).status, "invalid");
-assert.equal(history.addPin([], { type: "text", text: fileUriText }, { pinnedAt, sourcePath: fileSource }).status, "invalid");
-assert.equal(history.addPin([], { type: "image", path: imageCopy, mime: "image/png" }, { pinnedAt, sourcePath: "relative.png" }).status,
-  "invalid");
 
-// The cap is 50; a full list is refused without changing it.
-const fullPins = [];
-for (let index = 0; index < history.maxPins; index++)
-  fullPins.push({ entry: { type: "text", text: "pin " + index }, pinnedAt });
-const full = history.addPin(fullPins, { type: "text", text: "one more" }, { pinnedAt });
-assert.equal(full.status, "full");
-assert.equal(full.pins.length, history.maxPins);
-assert.equal(history.addPin(fullPins, { type: "text", text: "pin 3" }, { pinnedAt }).status, "duplicate");
-assert.equal(history.validatePins({ version: 1, pins: fullPins }).status, "ok");
-assert.equal(history.validatePins({ version: 1, pins: fullPins.concat({ entry: "extra", pinnedAt }) }).status, "oversized");
-
-// Serialization round-trips through the parser and stores only stock-format entries.
-const serializedPins = history.serializePins(pinList);
-assert.equal(serializedPins.status, "ok");
-const storedPins = JSON.parse(serializedPins.text);
-assert.equal(storedPins.version, 1);
-assert.deepEqual(storedPins.pins[1], {
-  entry: { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
-  pinnedAt,
-  sourcePath: imageSource,
-});
-assert.deepEqual(storedPins.pins[2], { entry: { type: "text", text: "alpha secret" }, pinnedAt });
-assert.equal(storedPins.pins[0].name, "Photo");
-assert.ok(serializedPins.text.endsWith("}\n"));
-const reparsedPins = history.parsePins(serializedPins.text);
-assert.equal(reparsedPins.status, "ok");
-assert.deepEqual(reparsedPins.pins, serializedPins.pins);
-
-// The caller reads a missing file as no pins. An existing file must validate
-// completely, even when empty, or the whole file is refused (and stays read-only)
-// rather than partially repaired.
-assert.deepEqual(history.parsePins(""), { status: "invalid", pins: [] });
-assert.deepEqual(history.parsePins(" \n"), { status: "invalid", pins: [] });
-for (const corrupt of [
-  "{", "[]", "null", JSON.stringify({ version: 2, pins: [] }), JSON.stringify({ pins: [] }),
-  JSON.stringify({ version: 1, pins: {} }),
-  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: 5 }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: "text" }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: "a\nb" }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt, name: 7 }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: { type: "image", path: "relative.png" }, pinnedAt }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: { type: "text", text: "", oversized: true, originalLength: 2000000 }, pinnedAt }] }),
-  JSON.stringify({ version: 1, pins: [{ entry: "same", pinnedAt }, { entry: { type: "text", text: "same" }, pinnedAt }] }),
-]) {
-  assert.equal(history.parsePins(corrupt).status, "invalid", corrupt);
+// Oversized, placeholder, blank, bad-timestamp, bad-sourcePath, and bad/taken-ID inputs are refused.
+const emptyFrozen = deepFreeze(history.emptyStore());
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "x".repeat(history.maxEntryTextLength + 1) }, { savedAt }),
+  { status: "oversized", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen,
+  { type: "text", text: "", oversized: true, originalLength: history.maxEntryTextLength + 1 }, { savedAt }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "  " }, { savedAt }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "no timestamp" }, {}),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "bad timestamp" }, { savedAt: "a\nb" }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "bad timestamp" }, { savedAt: "t".repeat(65) }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "bad name" }, { savedAt, name: 7 }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: "relative source" }, { savedAt, sourcePath: "/tmp/x.png" }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "text", text: fileUriText }, { savedAt, sourcePath: fileSource }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+assert.deepEqual(history.pinEntry(emptyFrozen, { type: "image", path: imageCopy, mime: "image/png" },
+  { savedAt, sourcePath: "relative.png" }),
+  { status: "invalid", store: emptyFrozen, itemId: "" });
+for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), null, 42]) {
+  assert.deepEqual(history.pinEntry(emptyFrozen, "valid text", { savedAt, id: badId }),
+    { status: "invalid", store: emptyFrozen, itemId: "" }, String(badId));
+  assert.deepEqual(history.createList(emptyFrozen, "Work", { createdAt, id: badId }),
+    { status: "invalid", store: emptyFrozen, listId: "" }, String(badId));
 }
-assert.equal(history.parsePins(" ".repeat(history.maxPinsFileBytes) + "{}").status, "oversized");
-assert.equal(history.parsePins(JSON.stringify({ version: 1, pins: [{ entry: "x".repeat(history.maxEntryTextLength + 1), pinnedAt }] })).status,
-  "oversized");
-assert.equal(history.serializePins([{ entry: "ok", pinnedAt: "" }]).status, "invalid");
 
-// Rename changes only the name; empty restores the default title.
-const renamed = history.renamePin(pinList, 2, "  Work\tlogin ");
-assert.equal(renamed.status, "ok");
-assert.equal(renamed.pins[2].name, "Work login");
-assert.equal(renamed.pins[2].entry, pinList[2].entry);
-assert.equal(pinList[2].name, "");
-assert.equal(history.renamePin(renamed.pins, 2, " \n ").pins[2].name, "");
-assert.equal(history.renamePin(pinList, 9, "x").status, "invalid");
-assert.equal(history.removePinAt(pinList, 1).length, 2);
-assert.equal(history.removePinAt(pinList, 7).length, 3);
+// IDs are unique across items AND lists together; random IDs regenerate on collision.
+{
+  let idStore = history.createList(store, "Ops", { createdAt, id: "lops" }).store;
+  // Item cannot take an existing item ID or list ID; list cannot take an existing list ID or item ID.
+  assert.equal(history.pinEntry(idStore, "brand new", { savedAt, id: "ia1" }).status, "invalid");
+  assert.equal(history.pinEntry(idStore, "brand new", { savedAt, id: "lops" }).status, "invalid");
+  assert.equal(history.createList(idStore, "Second", { createdAt, id: "lops" }).status, "invalid");
+  assert.equal(history.createList(idStore, "Second", { createdAt, id: "ia1" }).status, "invalid");
+  assert.equal(history.addEntryToList(idStore, "lops", "brand new", { savedAt, id: "ia1" }).status, "invalid");
+  assert.equal(history.addEntryToList(idStore, "lops", "brand new", { savedAt, id: "lops" }).status, "invalid");
+  // Even when matching an existing entry, a taken explicit ID is refused.
+  assert.equal(history.pinEntry(idStore, "alpha secret", { savedAt, id: "ib2" }).status, "invalid");
 
-// Pinned image files are released only when no other pin references them.
-assert.equal(history.pinImagePath(pinList[1]), imageCopy);
-assert.equal(history.pinImagePath(pinList[0]), "");
-assert.equal(history.pinImagePath(pinList[2]), "");
-assert.equal(history.pinImageReferenced(history.removePinAt(pinList, 1), imageCopy), false);
-assert.equal(history.pinImageReferenced(pinList, imageCopy), true);
-assert.equal(history.pinImageReferenced(pinList, ""), false);
+  // Random ID format ("i" / "l" + 7 [0-9a-z] chars) and collision regeneration.
+  const originalRandom = Math.random;
+  try {
+    let calls = 0;
+    Math.random = () => {
+      calls++;
+      // First 7 chars all '0' ("i0000000"), next 7 chars also '0' (collision!), then '1' ("i1111111").
+      return calls <= 14 ? 0 : (1 / 36 + 1e-9);
+    };
+    const firstRandom = history.pinEntry(history.emptyStore(), "first random", { savedAt });
+    assert.equal(firstRandom.status, "ok");
+    assert.equal(firstRandom.itemId, "i0000000");
+    const secondRandom = history.pinEntry(firstRandom.store, "second random", { savedAt });
+    assert.equal(secondRandom.status, "ok");
+    assert.equal(secondRandom.itemId, "i1111111");
+  } finally {
+    Math.random = originalRandom;
+  }
+  const autoItem = history.pinEntry(history.emptyStore(), "auto item", { savedAt });
+  assert.match(autoItem.itemId, /^i[0-9a-z]{7}$/);
+  const autoList = history.createList(autoItem.store, "Auto", { createdAt });
+  assert.match(autoList.listId, /^l[0-9a-z]{7}$/);
+}
+
+// Pin cap (50): a full pin list refuses a 51st pin without mutating, while an already-pinned entry returns "duplicate".
+{
+  let fullPinStore = history.emptyStore();
+  for (let index = 0; index < history.maxPins; index++) {
+    const res = history.pinEntry(fullPinStore, { type: "text", text: "pin " + index }, { savedAt, id: "p" + index });
+    assert.equal(res.status, "ok");
+    fullPinStore = res.store;
+  }
+  deepFreeze(fullPinStore);
+  const full = history.pinEntry(fullPinStore, { type: "text", text: "one more" }, { savedAt });
+  assert.deepEqual(full, { status: "full", store: fullPinStore, itemId: "" });
+  assert.equal(history.pinEntry(fullPinStore, { type: "text", text: "pin 3" }, { savedAt }).status, "duplicate");
+  // An unpinned item in a list also hits "full" via both pinItem and pinEntry.
+  let withExtraList = history.createList(fullPinStore, "Extra", { createdAt, id: "lextra" }).store;
+  withExtraList = history.addEntryToList(withExtraList, "lextra", "list only", { savedAt, id: "ilistonly" }).store;
+  deepFreeze(withExtraList);
+  assert.deepEqual(history.pinItem(withExtraList, "ilistonly"), { status: "full", store: withExtraList });
+  assert.deepEqual(history.pinEntry(withExtraList, "list only", { savedAt }),
+    { status: "full", store: withExtraList, itemId: "" });
+}
+
+// v1 validation and parsing stay intact for migration, and parseStore migrates real v1 documents deterministically.
+{
+  const fullV1Pins = Array.from({ length: history.maxPins }, (_, i) => ({
+    entry: { type: "text", text: "pin " + i },
+    pinnedAt: savedAt,
+  }));
+  assert.equal(history.validatePins({ version: 1, pins: fullV1Pins }).status, "ok");
+  assert.equal(history.validatePins({ version: 1, pins: fullV1Pins.concat({ entry: "extra", pinnedAt: savedAt }) }).status,
+    "oversized");
+
+  assert.deepEqual(history.parsePins(""), { status: "invalid", pins: [] });
+  assert.deepEqual(history.parsePins(" \n"), { status: "invalid", pins: [] });
+  for (const corrupt of [
+    "{", "[]", "null", JSON.stringify({ version: 2, pins: [] }), JSON.stringify({ pins: [] }),
+    JSON.stringify({ version: 1, pins: {} }),
+    JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: 5 }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: "text" }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: "a\nb" }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: savedAt, name: 7 }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: { type: "image", path: "relative.png" }, pinnedAt: savedAt }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: { type: "text", text: "", oversized: true, originalLength: 2000000 }, pinnedAt: savedAt }] }),
+    JSON.stringify({ version: 1, pins: [{ entry: "same", pinnedAt: savedAt }, { entry: { type: "text", text: "same" }, pinnedAt: savedAt }] }),
+  ]) {
+    assert.equal(history.parsePins(corrupt).status, "invalid", corrupt);
+    const parsedStore = history.parseStore(corrupt);
+    assert.equal(parsedStore.status, "invalid", corrupt);
+    assert.equal(parsedStore.migrated, false, corrupt);
+    assert.deepEqual(parsedStore.store, history.emptyStore(), corrupt);
+  }
+  assert.equal(history.parsePins(" ".repeat(history.maxPinsFileBytes) + "{}").status, "oversized");
+  assert.equal(history.parsePins(JSON.stringify({
+    version: 1,
+    pins: [{ entry: "x".repeat(history.maxEntryTextLength + 1), pinnedAt: savedAt }],
+  })).status, "oversized");
+
+  // Migration of a realistic v1 document (named file URI, image with sourcePath + capturedAt, color text, plain text).
+  const v1Raw = JSON.stringify({
+    version: 1,
+    pins: [
+      { entry: { type: "text", text: fileUriText }, name: " Photo\n", pinnedAt: "2026-11-26T12:03:00.000Z" },
+      {
+        entry: { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
+        pinnedAt: "2026-11-26T12:02:00.000Z",
+        sourcePath: imageSource,
+      },
+      { entry: { type: "text", text: "#7aa2f7" }, name: "Accent", pinnedAt: "2026-11-26T12:01:00.000Z" },
+      { entry: { type: "text", text: "alpha secret" }, pinnedAt: "2026-11-26T12:00:00.000Z" },
+    ],
+  }, null, 2) + "\n";
+
+  const migrated1 = history.parseStore(v1Raw);
+  const migrated2 = history.parseStore(v1Raw);
+  assert.equal(migrated1.status, "ok");
+  assert.equal(migrated1.migrated, true);
+  assert.deepEqual(migrated1, migrated2);
+  assert.deepEqual(migrated1.store.pinned, ["i1", "i2", "i3", "i4"]);
+  assert.deepEqual(migrated1.store.lists, []);
+  assert.deepEqual(migrated1.store.items.map((item) => item.id), ["i1", "i2", "i3", "i4"]);
+  assert.equal(migrated1.store.items[0].name, "Photo");
+  assert.equal(migrated1.store.items[0].savedAt, "2026-11-26T12:03:00.000Z");
+  assert.equal(migrated1.store.items[1].sourcePath, imageSource);
+  assert.equal(migrated1.store.items[1].entry.capturedAt, "2026-11-26 10:00");
+  assert.equal(migrated1.store.items[2].entry.color, "#7AA2F7");
+  assert.equal(migrated1.store.items[3].name, "");
+  assert.equal(migrated1.store.items[3].sourcePath, undefined);
+  assert.equal(history.validateStore(Object.assign({ version: 2 }, migrated1.store)).status, "ok");
+  // The v1 rules still accept the document the migration starts from.
+  const v1Pins = history.parsePins(v1Raw);
+  assert.equal(v1Pins.status, "ok");
+  assert.deepEqual(v1Pins.pins.map((pin) => pin.pinnedAt), migrated1.store.items.map((item) => item.savedAt));
+  // A migrated store is written as version 2 and reads back unchanged, no longer migrated.
+  const migratedText = history.serializeStore(migrated1.store);
+  assert.equal(migratedText.status, "ok");
+  assert.equal(JSON.parse(migratedText.text).version, 2);
+  assert.equal(JSON.parse(migratedText.text).items[1].sourcePath, imageSource);
+  assert.deepEqual(history.parseStore(migratedText.text), { status: "ok", store: migrated1.store, migrated: false });
+
+  // Empty v1 file migrates cleanly to emptyStore with migrated: true.
+  assert.deepEqual(history.parseStore('{"version":1,"pins":[]}'), {
+    status: "ok",
+    store: history.emptyStore(),
+    migrated: true,
+  });
+
+  // Oversized v1 documents fail with status "oversized", migrated: false, empty store.
+  assert.deepEqual(history.parseStore(JSON.stringify({
+    version: 1,
+    pins: fullV1Pins.concat({ entry: "extra", pinnedAt: savedAt }),
+  })), { status: "oversized", store: history.emptyStore(), migrated: false });
+}
+
+// validateStore: every invalid rule and every oversized limit.
+{
+  const baseItem = { id: "i1", entry: { type: "text", text: "ssh prod" }, savedAt };
+  const secondItem = { id: "i2", entry: { type: "image", path: imageCopy, mime: "image/png" }, savedAt, sourcePath: imageSource };
+  const validDoc = {
+    version: 2,
+    extraTop: "ignored",
+    items: [
+      Object.assign({ extraItem: 1 }, baseItem),
+      secondItem,
+    ],
+    pinned: ["i1"],
+    lists: [
+      { id: "l1", name: "Work", createdAt, items: ["i2", "i1"], extraList: true },
+      { id: "constructor", name: "Empty List", createdAt, items: [] },
+    ],
+  };
+  const checkedValid = history.validateStore(validDoc);
+  assert.equal(checkedValid.status, "ok");
+  assert.deepEqual(Object.keys(checkedValid.store), ["items", "pinned", "lists"]);
+  assert.deepEqual(Object.keys(checkedValid.store.items[0]), ["id", "entry", "name", "savedAt"]);
+  assert.deepEqual(Object.keys(checkedValid.store.items[1]), ["id", "entry", "name", "savedAt", "sourcePath"]);
+  assert.deepEqual(Object.keys(checkedValid.store.lists[0]), ["id", "name", "createdAt", "items"]);
+
+  for (const invalidDoc of [
+    null, undefined, "text", 42, [],
+    { items: [], pinned: [], lists: [] },
+    { version: 1, items: [], pinned: [], lists: [] },
+    { version: 3, items: [], pinned: [], lists: [] },
+    { version: 2, items: {}, pinned: [], lists: [] },
+    { version: 2, items: [], pinned: null, lists: [] },
+    { version: 2, items: [], pinned: [], lists: "bad" },
+    // Bad item shape / IDs / fields.
+    { version: 2, items: [null], pinned: [], lists: [] },
+    { version: 2, items: [[]], pinned: [], lists: [] },
+    { version: 2, items: [{ id: "i", entry: "ok", savedAt }], pinned: ["i"], lists: [] },
+    { version: 2, items: [{ id: "I1", entry: "ok", savedAt }], pinned: ["I1"], lists: [] },
+    { version: 2, items: [{ id: "1a", entry: "ok", savedAt }], pinned: ["1a"], lists: [] },
+    { version: 2, items: [{ id: "i" + "a".repeat(16), entry: "ok", savedAt }], pinned: ["i" + "a".repeat(16)], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: "   ", savedAt }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: { type: "text", text: "", oversized: true, originalLength: 2000000 }, savedAt }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: "ok", name: 99, savedAt }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: "ok", savedAt: "" }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: "ok", savedAt: "bad\ntime" }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: "ok", savedAt, sourcePath: "/tmp/a.png" }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [{ id: "i1", entry: { type: "image", path: imageCopy, mime: "image/png" }, savedAt, sourcePath: "rel.png" }], pinned: ["i1"], lists: [] },
+    // Duplicate item IDs & item/list ID collision.
+    { version: 2, items: [baseItem, { id: "i1", entry: "other", savedAt }], pinned: ["i1"], lists: [] },
+    { version: 2, items: [baseItem], pinned: ["i1"], lists: [{ id: "i1", name: "Work", createdAt, items: [] }] },
+    // Duplicate match keys across items (text, image sourcePath, image sha256, copied file path).
+    { version: 2, items: [baseItem, { id: "i2", entry: "ssh prod", savedAt }], pinned: ["i1", "i2"], lists: [] },
+    {
+      version: 2,
+      items: [
+        secondItem,
+        { id: "i3", entry: { type: "image", path: imageSource, mime: "image/png" }, savedAt },
+      ],
+      pinned: ["i2", "i3"],
+      lists: [],
+    },
+    {
+      version: 2,
+      items: [
+        secondItem,
+        { id: "i3", entry: { type: "image", path: "/other/" + imageHash + ".png", mime: "image/png" }, savedAt },
+      ],
+      pinned: ["i2", "i3"],
+      lists: [],
+    },
+    {
+      version: 2,
+      items: [
+        { id: "i1", entry: fileUriText, savedAt },
+        { id: "i2", entry: fileUriText + "\n", savedAt },
+      ],
+      pinned: ["i1", "i2"],
+      lists: [],
+    },
+    // Bad / missing / repeated IDs in pinned or list.items.
+    { version: 2, items: [baseItem], pinned: ["i1", "missing"], lists: [] },
+    { version: 2, items: [baseItem], pinned: [123], lists: [] },
+    { version: 2, items: [baseItem], pinned: ["i1", "i1"], lists: [] },
+    { version: 2, items: [baseItem], pinned: ["i1"], lists: [{ id: "l1", name: "Work", createdAt, items: ["missing"] }] },
+    { version: 2, items: [baseItem], pinned: ["i1"], lists: [{ id: "l1", name: "Work", createdAt, items: ["i1", "i1"] }] },
+    // Unreferenced item.
+    { version: 2, items: [baseItem], pinned: [], lists: [{ id: "l1", name: "Work", createdAt, items: [] }] },
+    // Bad list shape & stored list-name rules (must already equal normalized form and be valid).
+    { version: 2, items: [], pinned: [], lists: [null] },
+    { version: 2, items: [], pinned: [], lists: [[]] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "L1", name: "Work", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work", createdAt: "", items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work", createdAt, items: "bad" }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: 12, createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: " Work", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work ", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work\nItems", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work\tItems", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Work\u0000", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "x".repeat(41), createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "Clipboard", createdAt, items: [] }] },
+    { version: 2, items: [], pinned: [], lists: [{ id: "l1", name: "CLIPBOARD", createdAt, items: [] }] },
+    {
+      version: 2,
+      items: [],
+      pinned: [],
+      lists: [
+        { id: "l1", name: "Work", createdAt, items: [] },
+        { id: "l2", name: "work", createdAt, items: [] },
+      ],
+    },
+    {
+      version: 2,
+      items: [],
+      pinned: [],
+      lists: [
+        { id: "l1", name: "Work", createdAt, items: [] },
+        { id: "l1", name: "Other", createdAt, items: [] },
+      ],
+    },
+  ]) {
+    const res = history.validateStore(invalidDoc);
+    assert.deepEqual(res, { status: "invalid", store: history.emptyStore() }, JSON.stringify(invalidDoc));
+  }
+
+  // Oversized limits: >50 pins, >20 lists, >100 items in a list, >300 saved items, >1 MiB entry, >4 MiB aggregate text.
+  const makeItems = (count) => Array.from({ length: count }, (_, i) => ({
+    id: "i" + (i + 1),
+    entry: { type: "text", text: "item " + i },
+    savedAt,
+  }));
+  const items51 = makeItems(51);
+  assert.equal(history.validateStore({
+    version: 2,
+    items: items51,
+    pinned: items51.map((it) => it.id),
+    lists: [],
+  }).status, "oversized");
+
+  assert.equal(history.validateStore({
+    version: 2,
+    items: [],
+    pinned: [],
+    lists: Array.from({ length: 21 }, (_, i) => ({ id: "l" + (i + 1), name: "List " + i, createdAt, items: [] })),
+  }).status, "oversized");
+
+  const items101 = makeItems(101);
+  assert.equal(history.validateStore({
+    version: 2,
+    items: items101,
+    pinned: [],
+    lists: [{ id: "l1", name: "Big", createdAt, items: items101.map((it) => it.id) }],
+  }).status, "oversized");
+
+  const items300 = makeItems(300);
+  assert.equal(history.validateStore({
+    version: 2,
+    items: items300,
+    pinned: [],
+    lists: [
+      { id: "l1", name: "Part 1", createdAt, items: items300.slice(0, 100).map((it) => it.id) },
+      { id: "l2", name: "Part 2", createdAt, items: items300.slice(100, 200).map((it) => it.id) },
+      { id: "l3", name: "Part 3", createdAt, items: items300.slice(200, 300).map((it) => it.id) },
+    ],
+  }).status, "ok");
+
+  const items301 = makeItems(301);
+  assert.equal(history.validateStore({
+    version: 2,
+    items: items301,
+    pinned: ["i301"],
+    lists: [
+      { id: "l1", name: "Part 1", createdAt, items: items301.slice(0, 100).map((it) => it.id) },
+      { id: "l2", name: "Part 2", createdAt, items: items301.slice(100, 200).map((it) => it.id) },
+      { id: "l3", name: "Part 3", createdAt, items: items301.slice(200, 300).map((it) => it.id) },
+    ],
+  }).status, "oversized");
+
+  assert.equal(history.validateStore({
+    version: 2,
+    items: [{ id: "i1", entry: "x".repeat(history.maxEntryTextLength + 1), savedAt }],
+    pinned: ["i1"],
+    lists: [],
+  }).status, "oversized");
+
+  // Aggregate text limit spans ALL items (pinned + list-only).
+  const bigChunk = "q".repeat(history.maxEntryTextLength - 1);
+  const fourChunks = Array.from({ length: 4 }, (_, i) => ({ id: "i" + (i + 1), entry: bigChunk + i, savedAt }));
+  assert.equal(history.validateStore({
+    version: 2,
+    items: fourChunks,
+    pinned: ["i1", "i2"],
+    lists: [{ id: "l1", name: "Chunks", createdAt, items: ["i3", "i4"] }],
+  }).status, "ok");
+  assert.equal(history.validateStore({
+    version: 2,
+    items: fourChunks.concat({ id: "i5", entry: "overflows aggregate", savedAt }),
+    pinned: ["i1", "i2"],
+    lists: [{ id: "l1", name: "Chunks", createdAt, items: ["i3", "i4", "i5"] }],
+  }).status, "oversized");
+
+  // parseStore raw byte limit and unknown versions.
+  assert.deepEqual(history.parseStore(" ".repeat(history.maxPinsFileBytes) + "{}"),
+    { status: "oversized", store: history.emptyStore(), migrated: false });
+  assert.deepEqual(history.parseStore('{"version":3,"items":[],"pinned":[],"lists":[]}'),
+    { status: "invalid", store: history.emptyStore(), migrated: false });
+}
+
+// serializeStore: key ordering, round-trip through parseStore, dropping unreferenced items, and byte limit.
+{
+  let s = store;
+  s = history.createList(s, "DevOps", { createdAt, id: "ldev" }).store;
+  s = history.addItemToList(s, "ldev", "ia1").store;
+  const withOrphan = {
+    items: s.items.concat([{ id: "iorphan", entry: { type: "text", text: "unreferenced" }, name: "", savedAt }]),
+    pinned: s.pinned,
+    lists: s.lists,
+  };
+  deepFreeze(withOrphan);
+
+  const serializedStore = history.serializeStore(withOrphan);
+  assert.equal(serializedStore.status, "ok");
+  assert.equal(serializedStore.text.endsWith("}\n"), true);
+  assert.equal(serializedStore.text.endsWith("}\n\n"), false);
+  assert.equal(serializedStore.store.items.some((it) => it.id === "iorphan"), false);
+
+  const parsedJson = JSON.parse(serializedStore.text);
+  assert.deepEqual(Object.keys(parsedJson), ["version", "items", "pinned", "lists"]);
+  assert.equal(parsedJson.version, 2);
+  // Named item includes "name"; unnamed item omits "name"; image item includes "sourcePath".
+  assert.deepEqual(Object.keys(parsedJson.items[0]), ["id", "entry", "name", "savedAt"]);
+  assert.deepEqual(Object.keys(parsedJson.items[1]), ["id", "entry", "savedAt", "sourcePath"]);
+  assert.deepEqual(parsedJson.items[1], {
+    id: "ib2",
+    entry: { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
+    savedAt,
+    sourcePath: imageSource,
+  });
+  assert.deepEqual(Object.keys(parsedJson.items[2]), ["id", "entry", "savedAt"]);
+  assert.deepEqual(parsedJson.items[2], {
+    id: "ia1",
+    entry: { type: "text", text: "alpha secret" },
+    savedAt,
+  });
+  assert.deepEqual(Object.keys(parsedJson.lists[0]), ["id", "name", "createdAt", "items"]);
+
+  const reparsed = history.parseStore(serializedStore.text);
+  assert.equal(reparsed.status, "ok");
+  assert.equal(reparsed.migrated, false);
+  assert.deepEqual(reparsed.store, serializedStore.store);
+
+  // Corrupt store or UTF-8 byte overflow returns the ORIGINAL store unchanged.
+  const badStore = deepFreeze({ items: [{ id: "i1", entry: "ok", savedAt: "" }], pinned: ["i1"], lists: [] });
+  const badSerialized = history.serializeStore(badStore);
+  assert.equal(badSerialized.status, "invalid");
+  assert.equal(badSerialized.text, "");
+  assert.equal(badSerialized.store, badStore);
+
+  // Multi-byte UTF-8 characters can stay under maxAggregateTextLength (code units) while exceeding maxPinsFileBytes (bytes).
+  const multibyteStore = deepFreeze({
+    items: [
+      { id: "i1", entry: { type: "text", text: "é".repeat(history.maxEntryTextLength), color: "" }, name: "", savedAt },
+      { id: "i2", entry: { type: "text", text: "à".repeat(history.maxEntryTextLength), color: "" }, name: "", savedAt },
+      { id: "i3", entry: { type: "text", text: "ü".repeat(200000), color: "" }, name: "", savedAt },
+    ],
+    pinned: ["i1", "i2", "i3"],
+    lists: [],
+  });
+  const multibyteSerialized = history.serializeStore(multibyteStore);
+  assert.equal(multibyteSerialized.status, "oversized");
+  assert.equal(multibyteSerialized.text, "");
+  assert.equal(multibyteSerialized.store, multibyteStore);
+}
+
+// Lists, shared items, rename, unpin, membership helpers, listDeletionCounts, image reference tracking, and limits.
+{
+  let s = deepFreeze(store); // pinned: ["ic3", "ib2", "ia1"]
+
+  // Rename changes only the shared item name; empty restores default title; payload reference is preserved.
+  const renamedResult = history.renameItem(s, "ia1", "  Work\tlogin ");
+  assert.equal(renamedResult.status, "ok");
+  const renamedPins = history.storePins(renamedResult.store);
+  assert.equal(renamedPins[2].name, "Work login");
+  assert.deepEqual(renamedPins[2].entry, pinList[2].entry);
+  assert.equal(pinList[2].name, "");
+  const clearedName = history.renameItem(renamedResult.store, "ia1", " \n ");
+  assert.equal(clearedName.status, "ok");
+  assert.equal(history.storePins(clearedName.store)[2].name, "");
+  assert.deepEqual(history.renameItem(s, "missing", "x"), { status: "missing", store: s });
+
+  // Create lists in creation order (new lists go LAST).
+  let workRes = history.createList(renamedResult.store, "  Work ", { createdAt, id: "lwork" });
+  assert.equal(workRes.status, "ok");
+  let sshRes = history.createList(workRes.store, "SSH\nKeys", { createdAt, id: "lssh" });
+  assert.equal(sshRes.status, "ok");
+  let cur = deepFreeze(sshRes.store);
+  assert.deepEqual(cur.lists.map((l) => [l.id, l.name]), [["lwork", "Work"], ["lssh", "SSH Keys"]]);
+
+  // createList failure statuses return original store unchanged.
+  assert.deepEqual(history.createList(cur, "   ", { createdAt }), { status: "name-empty", store: cur, listId: "" });
+  assert.deepEqual(history.createList(cur, "z".repeat(41), { createdAt }), { status: "name-too-long", store: cur, listId: "" });
+  assert.deepEqual(history.createList(cur, "clipboard", { createdAt }), { status: "name-reserved", store: cur, listId: "" });
+  assert.deepEqual(history.createList(cur, "work", { createdAt }), { status: "name-taken", store: cur, listId: "" });
+  assert.deepEqual(history.createList(cur, "Valid", {}), { status: "invalid", store: cur, listId: "" });
+
+  // renameList statuses, including case-only rename on the same list.
+  const caseRenamed = history.renameList(cur, "lwork", "work");
+  assert.equal(caseRenamed.status, "ok");
+  assert.equal(caseRenamed.store.lists[0].name, "work");
+  assert.deepEqual(history.renameList(cur, "lmissing", "New"), { status: "missing", store: cur });
+  assert.deepEqual(history.renameList(cur, "lwork", ""), { status: "name-empty", store: cur });
+  assert.deepEqual(history.renameList(cur, "lwork", "z".repeat(41)), { status: "name-too-long", store: cur });
+  assert.deepEqual(history.renameList(cur, "lwork", "CLIPBOARD"), { status: "name-reserved", store: cur });
+  assert.deepEqual(history.renameList(cur, "lwork", "ssh keys"), { status: "name-taken", store: cur });
+
+  // Adding items & entries to lists (newest first; reusing existing saved items).
+  let step = history.addItemToList(cur, "lwork", "ib2"); // pinned image ib2 is now ALSO in Work
+  assert.equal(step.status, "ok");
+  cur = step.store;
+  step = history.addEntryToList(cur, "lwork", "alpha secret", { savedAt }); // reuses ia1!
+  assert.equal(step.status, "ok");
+  assert.equal(step.itemId, "ia1");
+  assert.equal(step.store.items.length, 3); // no duplicate item created
+  cur = step.store;
+  step = history.addEntryToList(cur, "lwork", { type: "image", path: secondImageCopy, mime: "image/png" },
+    { savedAt, id: "iimg2" });
+  assert.equal(step.status, "ok");
+  assert.equal(step.itemId, "iimg2");
+  cur = step.store;
+  step = history.addEntryToList(cur, "lwork", { type: "image", path: thirdImageCopy, mime: "image/png" },
+    { savedAt, id: "iimg3" });
+  assert.equal(step.status, "ok");
+  cur = step.store;
+  // Share iimg2 with lssh as well, plus an lssh-only text item.
+  cur = history.addItemToList(cur, "lssh", "iimg2").store;
+  cur = history.addEntryToList(cur, "lssh", "ssh deploy@prod", { savedAt, id: "issh1" }).store;
+  deepFreeze(cur);
+
+  // Newest first inside each list; itemListIds in list creation order.
+  assert.deepEqual(history.listItems(cur, "lwork").map((it) => it.id), ["iimg3", "iimg2", "ia1", "ib2"]);
+  assert.deepEqual(history.listItems(cur, "lssh").map((it) => it.id), ["issh1", "iimg2"]);
+  assert.deepEqual(history.listItems(cur, "missing"), []);
+  assert.deepEqual(history.itemListIds(cur, "iimg2"), ["lwork", "lssh"]);
+  assert.deepEqual(history.itemListIds(cur, "ic3"), []);
+  assert.deepEqual(history.itemListIds(cur, "missing"), []);
+
+  // Shared item name updates across pins and all lists simultaneously.
+  const sharedRename = history.renameItem(cur, "ia1", "Shared Secret");
+  assert.equal(history.storePins(sharedRename.store)[2].name, "Shared Secret");
+  assert.equal(history.listItems(sharedRename.store, "lwork")[2].name, "Shared Secret");
+
+  // Duplicate and missing errors on addEntryToList / addItemToList / removeFromList / pinItem / unpinItem.
+  assert.deepEqual(history.addEntryToList(cur, "lwork", "alpha secret", { savedAt }),
+    { status: "duplicate", store: cur, itemId: "" });
+  assert.deepEqual(history.addEntryToList(cur, "missing", "new", { savedAt }),
+    { status: "missing", store: cur, itemId: "" });
+  assert.deepEqual(history.addEntryToList(cur, "lwork", "   ", { savedAt }),
+    { status: "invalid", store: cur, itemId: "" });
+  assert.deepEqual(history.addEntryToList(cur, "lwork", "x".repeat(history.maxEntryTextLength + 1), { savedAt }),
+    { status: "oversized", store: cur, itemId: "" });
+  assert.deepEqual(history.addItemToList(cur, "lwork", "ia1"), { status: "duplicate", store: cur });
+  assert.deepEqual(history.addItemToList(cur, "missing", "ia1"), { status: "missing", store: cur });
+  assert.deepEqual(history.addItemToList(cur, "lwork", "missing"), { status: "missing", store: cur });
+  assert.deepEqual(history.removeFromList(cur, "missing", "ia1"), { status: "missing", store: cur });
+  assert.deepEqual(history.removeFromList(cur, "lwork", "ic3"), { status: "missing", store: cur });
+  assert.deepEqual(history.pinItem(cur, "missing"), { status: "missing", store: cur });
+  assert.deepEqual(history.pinItem(cur, "ia1"), { status: "duplicate", store: cur });
+  assert.deepEqual(history.unpinItem(cur, "issh1"), { status: "missing", store: cur });
+  assert.deepEqual(history.unpinItem(cur, "missing"), { status: "missing", store: cur });
+
+  // pinItem and pinEntry reuse an existing list item without creating a duplicate item.
+  const pinnedFromList = history.pinItem(cur, "issh1");
+  assert.equal(pinnedFromList.status, "ok");
+  assert.equal(pinnedFromList.store.pinned[0], "issh1");
+  assert.equal(pinnedFromList.store.items.length, cur.items.length);
+  const pinnedEntryFromList = history.pinEntry(cur, "ssh deploy@prod", { savedAt });
+  assert.equal(pinnedEntryFromList.status, "ok");
+  assert.equal(pinnedEntryFromList.itemId, "issh1");
+  assert.equal(pinnedEntryFromList.store.items.length, cur.items.length);
+
+  // Image reference tracking across pins and lists:
+  // ib2 is both pinned and in lwork -> unpinning ib2 keeps the item AND its private image!
+  assert.equal(history.pinImagePath(pinList[1]), imageCopy);
+  assert.equal(history.pinImagePath(pinList[0]), "");
+  assert.equal(history.storeImageReferenced(cur, imageCopy), true);
+  assert.equal(history.storeImageReferenced(cur, secondImageCopy), true);
+  assert.equal(history.storeImageReferenced(cur, thirdImageCopy), true);
+  assert.equal(history.storeImageReferenced(cur, ""), false);
+
+  const afterUnpinShared = history.unpinItem(cur, "ib2");
+  assert.equal(afterUnpinShared.status, "ok");
+  assert.equal(afterUnpinShared.store.pinned.includes("ib2"), false);
+  assert.equal(afterUnpinShared.store.items.some((it) => it.id === "ib2"), true);
+  assert.equal(history.storeImageReferenced(afterUnpinShared.store, imageCopy), true);
+  assert.deepEqual(history.releasedImagePaths(cur, afterUnpinShared.store), []);
+
+  // Removing ib2 from lwork now leaves it unreferenced -> item dropped and image released!
+  const afterRemoveLastRef = history.removeFromList(afterUnpinShared.store, "lwork", "ib2");
+  assert.equal(afterRemoveLastRef.status, "ok");
+  assert.equal(afterRemoveLastRef.store.items.some((it) => it.id === "ib2"), false);
+  assert.equal(history.storeImageReferenced(afterRemoveLastRef.store, imageCopy), false);
+  assert.deepEqual(history.releasedImagePaths(afterUnpinShared.store, afterRemoveLastRef.store), [imageCopy]);
+
+  // Unpinning an image NOT in any list drops it immediately and releases its image.
+  const onlyPinnedImg = history.pinEntry(history.emptyStore(),
+    { type: "image", path: imageCopy, mime: "image/png" }, { savedAt, id: "ionly" }).store;
+  const unpinnedOnly = history.unpinItem(onlyPinnedImg, "ionly").store;
+  assert.equal(unpinnedOnly.items.length, 0);
+  assert.deepEqual(history.releasedImagePaths(onlyPinnedImg, unpinnedOnly), [imageCopy]);
+
+  // listDeletionCounts & deleteList:
+  // In cur, lwork has 4 items: iimg3 (exclusive -> dropped), iimg2 (in lssh -> kept), ia1 (pinned -> kept), ib2 (pinned -> kept).
+  assert.deepEqual(history.listDeletionCounts(cur, "lwork"), { total: 4, dropped: 1, kept: 3 });
+  assert.deepEqual(history.listDeletionCounts(cur, "lssh"), { total: 2, dropped: 1, kept: 1 });
+  assert.deepEqual(history.listDeletionCounts(cur, "missing"), { total: 0, dropped: 0, kept: 0 });
+
+  // After unpinning ib2 (afterUnpinShared.store), lwork has 4 items: iimg3 and ib2 are exclusive (dropped: 2), iimg2 and ia1 are kept (kept: 2).
+  assert.deepEqual(history.listDeletionCounts(afterUnpinShared.store, "lwork"), { total: 4, dropped: 2, kept: 2 });
+  const deletedWork = history.deleteList(afterUnpinShared.store, "lwork");
+  assert.equal(deletedWork.status, "ok");
+  assert.equal(deletedWork.store.lists.length, 1);
+  assert.equal(deletedWork.store.lists[0].id, "lssh");
+  assert.deepEqual(deletedWork.store.items.map((it) => it.id).sort(), ["ia1", "ic3", "iimg2", "issh1"]);
+  // Only thirdImageCopy (iimg3) and imageCopy (ib2) were released; secondImageCopy (iimg2 in lssh) stays!
+  assert.deepEqual(history.releasedImagePaths(afterUnpinShared.store, deletedWork.store).sort(),
+    [imageCopy, thirdImageCopy].sort());
+  assert.equal(history.storeImageReferenced(deletedWork.store, secondImageCopy), true);
+  assert.deepEqual(history.deleteList(cur, "missing"), { status: "missing", store: cur });
+}
+
+// Capacity limits on lists (20), list items (100), saved items (300), and aggregate text across operations.
+{
+  let twentyLists = history.emptyStore();
+  for (let i = 0; i < history.maxLists; i++) {
+    const res = history.createList(twentyLists, "List " + i, { createdAt, id: "l" + i });
+    assert.equal(res.status, "ok");
+    twentyLists = res.store;
+  }
+  deepFreeze(twentyLists);
+  assert.deepEqual(history.createList(twentyLists, "Twenty-first", { createdAt }),
+    { status: "lists-full", store: twentyLists, listId: "" });
+  assert.equal(history.createList(twentyLists, "list 0", { createdAt }).status, "name-taken");
+
+  // Fill l0 to 100 items, l1 to 100 items, l2 to 100 items = 300 saved items total.
+  let capped = history.emptyStore();
+  for (let l = 0; l < 3; l++) {
+    capped = history.createList(capped, "Bucket " + l, { createdAt, id: "lb" + l }).store;
+    for (let i = 0; i < history.maxListItems; i++) {
+      const idx = l * history.maxListItems + i;
+      const res = history.addEntryToList(capped, "lb" + l, "entry-" + idx, { savedAt, id: "it" + idx });
+      assert.equal(res.status, "ok");
+      capped = res.store;
+    }
+  }
+  capped = history.createList(capped, "Bucket 3", { createdAt, id: "lb3" }).store;
+  deepFreeze(capped);
+  assert.equal(capped.items.length, history.maxSavedItems);
+
+  // lb0 has 100 items: adding a new or existing item to lb0 fails with "list-full", while duplicate in lb0 returns "duplicate".
+  assert.deepEqual(history.addEntryToList(capped, "lb0", "brand-new", { savedAt }),
+    { status: "list-full", store: capped, itemId: "" });
+  assert.deepEqual(history.addItemToList(capped, "lb0", "it150"),
+    { status: "list-full", store: capped });
+  assert.deepEqual(history.addEntryToList(capped, "lb0", "entry-0", { savedAt }),
+    { status: "duplicate", store: capped, itemId: "" });
+
+  // lb3 is empty, but store has 300 saved items: new entry fails with "items-full", BOTH in addEntryToList and pinEntry!
+  assert.deepEqual(history.addEntryToList(capped, "lb3", "brand-new-301", { savedAt }),
+    { status: "items-full", store: capped, itemId: "" });
+  assert.deepEqual(history.pinEntry(capped, "brand-new-301", { savedAt }),
+    { status: "items-full", store: capped, itemId: "" });
+
+  // Reusing one of the 300 existing items in lb3 or pinned succeeds ("ok") because no 301st item is created!
+  assert.equal(history.addEntryToList(capped, "lb3", "entry-5", { savedAt }).status, "ok");
+  assert.equal(history.addItemToList(capped, "lb3", "it5").status, "ok");
+  assert.equal(history.pinEntry(capped, "entry-5", { savedAt }).status, "ok");
+  assert.equal(history.pinItem(capped, "it5").status, "ok");
+
+  // Aggregate text overflow in pinEntry and addEntryToList returns "oversized" and original store.
+  const big = "m".repeat(history.maxEntryTextLength - 1);
+  let nearMax = history.createList(history.emptyStore(), "Big", { createdAt, id: "lbig" }).store;
+  for (let i = 0; i < 4; i++) {
+    nearMax = history.addEntryToList(nearMax, "lbig", big + i, { savedAt, id: "ibig" + i }).store;
+  }
+  deepFreeze(nearMax);
+  assert.deepEqual(history.pinEntry(nearMax, "overflow text", { savedAt }),
+    { status: "oversized", store: nearMax, itemId: "" });
+  assert.deepEqual(history.addEntryToList(nearMax, "lbig", "overflow text", { savedAt }),
+    { status: "oversized", store: nearMax, itemId: "" });
+
+  // Invalid store input to every operation returns non-"ok" and the exact original input reference.
+  const invalidStoreInput = deepFreeze({ items: [null], pinned: [], lists: [] });
+  assert.equal(history.pinEntry(invalidStoreInput, "x", { savedAt }).store, invalidStoreInput);
+  assert.equal(history.pinItem(invalidStoreInput, "i1").store, invalidStoreInput);
+  assert.equal(history.unpinItem(invalidStoreInput, "i1").store, invalidStoreInput);
+  assert.equal(history.renameItem(invalidStoreInput, "i1", "n").store, invalidStoreInput);
+  assert.equal(history.createList(invalidStoreInput, "Work", { createdAt }).store, invalidStoreInput);
+  assert.equal(history.renameList(invalidStoreInput, "l1", "Work").store, invalidStoreInput);
+  assert.equal(history.deleteList(invalidStoreInput, "l1").store, invalidStoreInput);
+  assert.equal(history.addEntryToList(invalidStoreInput, "l1", "x", { savedAt }).store, invalidStoreInput);
+  assert.equal(history.addItemToList(invalidStoreInput, "l1", "i1").store, invalidStoreInput);
+  assert.equal(history.removeFromList(invalidStoreInput, "l1", "i1").store, invalidStoreInput);
+}
 
 // Display: matching pins first, hidden history duplicates, names searchable, counts complete.
+const renamedStorePins = history.storePins(history.renameItem(store, "ia1", "Work login").store);
 const pinHistory = parsedEntries([
   "beta",
   "alpha secret",
@@ -962,8 +1650,8 @@ const pinHistory = parsedEntries([
   "https://example.com/page",
 ]);
 const preparedPinHistory = history.prepareRows(pinHistory);
-const preparedPinList = history.preparePins(renamed.pins);
-const hiddenKeys = history.pinnedKeySet(renamed.pins);
+const preparedPinList = history.preparePins(renamedStorePins);
+const hiddenKeys = history.pinnedKeySet(renamedStorePins);
 assert.deepEqual(preparedPinList.map((row) => [row.pinned, row.pinIndex, row.index]), [[true, 0, -1], [true, 1, -1], [true, 2, -1]]);
 assert.equal(preparedPinList[0].previewText, "photo one.png");
 assert.equal(preparedPinList[0].previewImage, fileSource);
@@ -998,15 +1686,15 @@ assert.equal(history.previewCaption("link", 1, 9, false), "LINK · 1 OF 9");
 assert.equal(history.sectionCaption("recent", 12), "RECENT · 12");
 
 // Deleting a pin also removes its history copies; unrelated and invalid records stay.
-const withoutCopies = history.removePinnedFromHistory(pinHistory.concat([{ type: "bogus" }]), renamed.pins[1]);
+const withoutCopies = history.removePinnedFromHistory(pinHistory.concat([{ type: "bogus" }]), renamedStorePins[1]);
 assert.equal(withoutCopies.length, pinHistory.length);
 assert.ok(withoutCopies.every((entry) => entry.path !== imageSource));
-assert.equal(history.removePinnedFromHistory(pinHistory, renamed.pins[0]).length, pinHistory.length - 1);
-assert.equal(history.removePinnedFromHistory(pinHistory, renamed.pins[2])[1].type, "image");
+assert.equal(history.removePinnedFromHistory(pinHistory, renamedStorePins[0]).length, pinHistory.length - 1);
+assert.equal(history.removePinnedFromHistory(pinHistory, renamedStorePins[2])[1].type, "image");
 
 // Only an entry whose every non-empty line is one file:// URI is a copied file.
 // Prose containing a file:// line is ordinary text: it neither hides nor deletes
-// the copied file's history entry, nor collides with it in the pins file.
+// the copied file's history entry, nor collides with it in the saved-item store.
 const copiedFile = "file:///tmp/report%20final.png";
 const proseWithFile = "Attach this:\n" + copiedFile + "\nthanks";
 const otherProse = "See\n" + copiedFile;
@@ -1016,13 +1704,14 @@ assert.deepEqual(history.entryMatchKeys({ type: "text", text: proseWithFile }), 
 assert.deepEqual(history.entryMatchKeys({ type: "text", text: copiedFile + "\nfile:///tmp/b.png" }),
   ["text:" + copiedFile + "\nfile:///tmp/b.png"]);
 assert.deepEqual(history.entryMatchKeys({ type: "text", text: "  \n" + copiedFile + "\r\n\n" }).length, 2);
-let proseList = history.addPin([], proseWithFile, { pinnedAt }).pins;
-assert.equal(history.addPin(proseList, otherProse, { pinnedAt }).status, "ok");
-assert.equal(history.addPin(proseList, copiedFile, { pinnedAt }).status, "ok");
-proseList = history.addPin(proseList, otherProse, { pinnedAt }).pins;
-proseList = history.addPin(proseList, copiedFile, { pinnedAt }).pins;
-assert.equal(history.validatePins({ version: 1, pins: proseList }).status, "ok");
-assert.equal(history.parsePins(history.serializePins(proseList).text).status, "ok");
+let proseStore = history.pinEntry(history.emptyStore(), proseWithFile, { savedAt }).store;
+assert.equal(history.pinEntry(proseStore, otherProse, { savedAt }).status, "ok");
+assert.equal(history.pinEntry(proseStore, copiedFile, { savedAt }).status, "ok");
+proseStore = history.pinEntry(proseStore, otherProse, { savedAt }).store;
+proseStore = history.pinEntry(proseStore, copiedFile, { savedAt }).store;
+assert.equal(history.validateStore(Object.assign({ version: 2 }, proseStore)).status, "ok");
+assert.equal(history.parseStore(history.serializeStore(proseStore).text).status, "ok");
+const proseList = history.storePins(proseStore);
 const proseHistory = parsedEntries([copiedFile, proseWithFile, "unrelated"]);
 assert.deepEqual(history.removePinnedFromHistory(proseHistory, proseList[2]).map((entry) => entry.text),
   [copiedFile, "unrelated"]);
@@ -1030,6 +1719,7 @@ const proseOnlyKeys = history.pinnedKeySet([proseList[2]]);
 assert.deepEqual(history.displayRows(history.prepareRows(proseHistory), "", 60, "all", proseOnlyKeys).map((row) => row.index),
   [0, 2]);
 assert.equal(history.findPinIndex(proseList, copiedFile + "\n"), 0);
+assert.equal(history.findSavedItem(proseStore, copiedFile + "\n"), proseList[0].id);
 
 assert.equal(history.clearHistoryMessage(0), "Delete entire clipboard history?");
 assert.equal(history.clearHistoryMessage(1), "Delete clipboard history? 1 pinned entry is kept.");

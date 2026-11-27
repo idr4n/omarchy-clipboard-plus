@@ -880,21 +880,35 @@ function previewCaption(entryType, position, total, pinned) {
     + " OF " + Math.max(0, Math.floor(Number(total) || 0))
 }
 
-// Pinned entries live in Clipboard Plus's own file, never in stock history.
+// Pinned entries and named lists share Clipboard Plus's saved-item store file,
+// never stock history.
 var maxPins = 50
 var maxPinNameLength = 120
 var maxPinnedAtLength = 64
 var pinsFileVersion = 1
+var storeFileVersion = 2
 var maxPinsFileBytes = maxHistoryFileBytes
+var maxLists = 20
+var maxListItems = 100
+var maxSavedItems = 300
+var maxListNameLength = 40
+var reservedListName = "Clipboard"
+var storeIdAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// Single-line list names: line breaks and tabs become spaces, every other
+// control character is removed, and the result is trimmed without truncation.
+function normalizeListName(value) {
+  if (typeof value !== "string") return ""
+  return value
+    .replace(/\r\n|[\t\n\v\f\r\u0085\u2028\u2029]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .trim()
+}
 
 // Single-line display names: line breaks and tabs become spaces, every other
 // control character is removed, and the result is trimmed to 120 code units.
 function normalizePinName(value) {
-  if (typeof value !== "string") return ""
-  var text = value
-    .replace(/\r\n|[\t\n\v\f\r\u0085\u2028\u2029]/g, " ")
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
-    .trim()
+  var text = normalizeListName(value)
   if (text.length > maxPinNameLength) {
     text = text.slice(0, maxPinNameLength)
     var last = text.charCodeAt(text.length - 1)
@@ -1069,79 +1083,887 @@ function storedEntry(entry) {
   return image
 }
 
-function serializePins(pins) {
-  var validated = validatePins({ version: pinsFileVersion, pins: pins })
-  if (validated.status !== "ok") return { status: validated.status, text: "", pins: [] }
-  var stored = []
-  for (var i = 0; i < validated.pins.length; i++) {
-    var pin = validated.pins[i]
-    var value = { entry: storedEntry(pin.entry) }
-    if (pin.name) value.name = pin.name
-    value.pinnedAt = pin.pinnedAt
-    if (pin.sourcePath) value.sourcePath = pin.sourcePath
-    stored.push(value)
+function validTimestamp(value) {
+  return typeof value === "string" && value.length > 0
+    && value.length <= maxPinnedAtLength && !/[\u0000-\u001f\u007f]/.test(value)
+}
+
+function validStoreId(id) {
+  return typeof id === "string" && /^[a-z][a-z0-9]{1,15}$/.test(id)
+}
+
+function storeIdSet(store) {
+  var ids = Object.create(null)
+  if (!store || typeof store !== "object") return ids
+  var items = Array.isArray(store.items) ? store.items : []
+  var lists = Array.isArray(store.lists) ? store.lists : []
+  for (var i = 0; i < items.length; i++) {
+    if (items[i] && typeof items[i].id === "string") ids[items[i].id] = true
   }
-  var text = JSON.stringify({ version: pinsFileVersion, pins: stored }, null, 2) + "\n"
-  if (utf8ByteLength(text) > maxPinsFileBytes) return { status: "oversized", text: "", pins: [] }
-  return { status: "ok", text: text, pins: validated.pins }
+  for (var j = 0; j < lists.length; j++) {
+    if (lists[j] && typeof lists[j].id === "string") ids[lists[j].id] = true
+  }
+  return ids
+}
+
+function nextStoreId(prefix, taken) {
+  var id = ""
+  while (!id || taken[id] === true) {
+    id = prefix
+    for (var i = 0; i < 7; i++) {
+      id += storeIdAlphabet.charAt(Math.floor(Math.random() * storeIdAlphabet.length))
+    }
+  }
+  return id
+}
+
+function emptyStore() {
+  return { items: [], pinned: [], lists: [] }
+}
+
+function listNameStatus(store, name, exceptListId) {
+  if (typeof name !== "string") return "name-empty"
+  var normalized = normalizeListName(name)
+  if (!normalized) return "name-empty"
+  if (normalized.length > maxListNameLength) return "name-too-long"
+  var lower = normalized.toLowerCase()
+  if (lower === reservedListName.toLowerCase()) return "name-reserved"
+  var lists = store && typeof store === "object" && Array.isArray(store.lists) ? store.lists : []
+  var skipId = typeof exceptListId === "string" ? exceptListId : ""
+  for (var i = 0; i < lists.length; i++) {
+    var list = lists[i]
+    if (!list || typeof list !== "object") continue
+    if (skipId && list.id === skipId) continue
+    if (typeof list.name === "string" && normalizeListName(list.name).toLowerCase() === lower)
+      return "name-taken"
+  }
+  return "ok"
+}
+
+function checkedItemFields(entryValue, nameValue, savedAtValue, sourcePathValue) {
+  var checked = checkedEntry(entryValue, false, false)
+  if (checked.status !== "ok") return { status: checked.status, item: null, textLength: 0 }
+
+  var name = ""
+  if (nameValue !== undefined && nameValue !== null) {
+    if (typeof nameValue !== "string") return { status: "invalid", item: null, textLength: 0 }
+    name = normalizePinName(nameValue)
+  }
+  if (!validTimestamp(savedAtValue))
+    return { status: "invalid", item: null, textLength: 0 }
+
+  var item = { entry: checked.entry, name: name, savedAt: savedAtValue }
+  if (sourcePathValue !== undefined && sourcePathValue !== null) {
+    if (!validPinPath(sourcePathValue) || checked.entry.type !== "image")
+      return { status: "invalid", item: null, textLength: 0 }
+    item.sourcePath = sourcePathValue
+  }
+  return { status: "ok", item: item, textLength: checked.textLength }
+}
+
+function checkedSavedItem(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !validStoreId(value.id))
+    return { status: "invalid", item: null, textLength: 0 }
+  var fields = checkedItemFields(value.entry, value.name, value.savedAt, value.sourcePath)
+  if (fields.status !== "ok") return fields
+  var item = {
+    id: value.id,
+    entry: fields.item.entry,
+    name: fields.item.name,
+    savedAt: fields.item.savedAt
+  }
+  if (fields.item.sourcePath) item.sourcePath = fields.item.sourcePath
+  return { status: "ok", item: item, textLength: fields.textLength }
+}
+
+// Strict version-2 store validation: required shape, unique item/list IDs, unique
+// match keys across items, valid references without duplicates per array, every
+// item referenced at least once, valid normalized list names, and all limits.
+function validateStoreWithMetrics(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || value.version !== storeFileVersion
+      || !Array.isArray(value.items)
+      || !Array.isArray(value.pinned)
+      || !Array.isArray(value.lists))
+    return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+
+  if (value.items.length > maxSavedItems
+      || value.pinned.length > maxPins
+      || value.lists.length > maxLists)
+    return { status: "oversized", store: emptyStore(), aggregateTextLength: 0 }
+
+  var items = []
+  var itemsById = Object.create(null)
+  var seenIds = Object.create(null)
+  var seenKeys = Object.create(null)
+  var aggregateTextLength = 0
+
+  for (var i = 0; i < value.items.length; i++) {
+    var checked = checkedSavedItem(value.items[i])
+    if (checked.status !== "ok")
+      return { status: checked.status, store: emptyStore(), aggregateTextLength: 0 }
+    if (seenIds[checked.item.id] === true)
+      return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+    if (checked.textLength > maxAggregateTextLength - aggregateTextLength)
+      return { status: "oversized", store: emptyStore(), aggregateTextLength: 0 }
+    aggregateTextLength += checked.textLength
+
+    var keys = pinMatchKeys(checked.item)
+    for (var k = 0; k < keys.length; k++) {
+      if (seenKeys[keys[k]] === true)
+        return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+    }
+    for (k = 0; k < keys.length; k++) seenKeys[keys[k]] = true
+
+    seenIds[checked.item.id] = true
+    itemsById[checked.item.id] = checked.item
+    items.push(checked.item)
+  }
+
+  var pinned = []
+  var pinnedSeen = Object.create(null)
+  var referenced = Object.create(null)
+  for (var p = 0; p < value.pinned.length; p++) {
+    var pinId = value.pinned[p]
+    if (typeof pinId !== "string" || !itemsById[pinId] || pinnedSeen[pinId] === true)
+      return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+    pinnedSeen[pinId] = true
+    referenced[pinId] = true
+    pinned.push(pinId)
+  }
+
+  var lists = []
+  var seenListNames = Object.create(null)
+  var reservedLower = reservedListName.toLowerCase()
+  for (var l = 0; l < value.lists.length; l++) {
+    var rawList = value.lists[l]
+    if (!rawList || typeof rawList !== "object" || Array.isArray(rawList)
+        || !validStoreId(rawList.id) || seenIds[rawList.id] === true
+        || typeof rawList.name !== "string"
+        || !validTimestamp(rawList.createdAt)
+        || !Array.isArray(rawList.items))
+      return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+
+    var normalizedName = normalizeListName(rawList.name)
+    var lowerName = normalizedName.toLowerCase()
+    if (rawList.name !== normalizedName
+        || normalizedName.length === 0
+        || normalizedName.length > maxListNameLength
+        || lowerName === reservedLower
+        || seenListNames[lowerName] === true)
+      return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+
+    if (rawList.items.length > maxListItems)
+      return { status: "oversized", store: emptyStore(), aggregateTextLength: 0 }
+
+    var listItemIds = []
+    var listSeen = Object.create(null)
+    for (var m = 0; m < rawList.items.length; m++) {
+      var listItemId = rawList.items[m]
+      if (typeof listItemId !== "string" || !itemsById[listItemId] || listSeen[listItemId] === true)
+        return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+      listSeen[listItemId] = true
+      referenced[listItemId] = true
+      listItemIds.push(listItemId)
+    }
+
+    seenIds[rawList.id] = true
+    seenListNames[lowerName] = true
+    lists.push({
+      id: rawList.id,
+      name: normalizedName,
+      createdAt: rawList.createdAt,
+      items: listItemIds
+    })
+  }
+
+  for (var r = 0; r < items.length; r++) {
+    if (referenced[items[r].id] !== true)
+      return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+  }
+
+  return {
+    status: "ok",
+    store: { items: items, pinned: pinned, lists: lists },
+    aggregateTextLength: aggregateTextLength
+  }
+}
+
+function validateStore(value) {
+  var result = validateStoreWithMetrics(value)
+  return { status: result.status, store: result.store }
+}
+
+function validateInMemoryStore(store) {
+  if (!store || typeof store !== "object" || Array.isArray(store))
+    return { status: "invalid", store: emptyStore(), aggregateTextLength: 0 }
+  return validateStoreWithMetrics({
+    version: storeFileVersion,
+    items: store.items,
+    pinned: store.pinned,
+    lists: store.lists
+  })
+}
+
+function parseStoreResult(status, store, migrated) {
+  return {
+    status: status,
+    store: status === "ok" ? store : emptyStore(),
+    migrated: status === "ok" && migrated === true
+  }
+}
+
+function parseStore(raw) {
+  var source = String(raw === undefined || raw === null ? "" : raw)
+  if (utf8ByteLength(source) > maxPinsFileBytes) return parseStoreResult("oversized")
+  var parsed
+  try {
+    parsed = JSON.parse(source)
+  } catch (e) {
+    return parseStoreResult("invalid")
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return parseStoreResult("invalid")
+  if (parsed.version === pinsFileVersion) {
+    var v1 = validatePins(parsed)
+    if (v1.status !== "ok") return parseStoreResult(v1.status)
+    var items = []
+    var pinned = []
+    for (var i = 0; i < v1.pins.length; i++) {
+      var pin = v1.pins[i]
+      var id = "i" + (i + 1)
+      var item = {
+        id: id,
+        entry: pin.entry,
+        name: pin.name,
+        savedAt: pin.pinnedAt
+      }
+      if (pin.sourcePath) item.sourcePath = pin.sourcePath
+      items.push(item)
+      pinned.push(id)
+    }
+    return parseStoreResult("ok", { items: items, pinned: pinned, lists: [] }, true)
+  }
+  if (parsed.version === storeFileVersion) {
+    var v2 = validateStore(parsed)
+    return parseStoreResult(v2.status, v2.store, false)
+  }
+  return parseStoreResult("invalid")
+}
+
+function serializeStore(store) {
+  if (!store || typeof store !== "object" || Array.isArray(store)
+      || !Array.isArray(store.items)
+      || !Array.isArray(store.pinned)
+      || !Array.isArray(store.lists))
+    return { status: "invalid", text: "", store: store }
+
+  var referenced = Object.create(null)
+  for (var p = 0; p < store.pinned.length; p++) {
+    if (typeof store.pinned[p] === "string") referenced[store.pinned[p]] = true
+  }
+  for (var l = 0; l < store.lists.length; l++) {
+    var rawList = store.lists[l]
+    if (!rawList || typeof rawList !== "object" || Array.isArray(rawList) || !Array.isArray(rawList.items))
+      return { status: "invalid", text: "", store: store }
+    for (var m = 0; m < rawList.items.length; m++) {
+      if (typeof rawList.items[m] === "string") referenced[rawList.items[m]] = true
+    }
+  }
+
+  var keptItems = []
+  var seenIds = Object.create(null)
+  var seenKeys = Object.create(null)
+  for (var i = 0; i < store.items.length; i++) {
+    var checked = checkedSavedItem(store.items[i])
+    if (checked.status !== "ok") return { status: checked.status, text: "", store: store }
+    if (seenIds[checked.item.id] === true) return { status: "invalid", text: "", store: store }
+    seenIds[checked.item.id] = true
+    var keys = pinMatchKeys(checked.item)
+    for (var k = 0; k < keys.length; k++) {
+      if (seenKeys[keys[k]] === true) return { status: "invalid", text: "", store: store }
+    }
+    for (k = 0; k < keys.length; k++) seenKeys[keys[k]] = true
+    if (referenced[checked.item.id] === true) keptItems.push(checked.item)
+  }
+
+  var validated = validateStore({
+    version: storeFileVersion,
+    items: keptItems,
+    pinned: store.pinned,
+    lists: store.lists
+  })
+  if (validated.status !== "ok") return { status: validated.status, text: "", store: store }
+
+  var storedItems = []
+  for (var s = 0; s < validated.store.items.length; s++) {
+    var item = validated.store.items[s]
+    var storedItem = { id: item.id, entry: storedEntry(item.entry) }
+    if (item.name) storedItem.name = item.name
+    storedItem.savedAt = item.savedAt
+    if (item.sourcePath) storedItem.sourcePath = item.sourcePath
+    storedItems.push(storedItem)
+  }
+
+  var storedLists = []
+  for (var sl = 0; sl < validated.store.lists.length; sl++) {
+    var list = validated.store.lists[sl]
+    storedLists.push({
+      id: list.id,
+      name: list.name,
+      createdAt: list.createdAt,
+      items: list.items.slice()
+    })
+  }
+
+  var text = JSON.stringify({
+    version: storeFileVersion,
+    items: storedItems,
+    pinned: validated.store.pinned,
+    lists: storedLists
+  }, null, 2) + "\n"
+  if (utf8ByteLength(text) > maxPinsFileBytes)
+    return { status: "oversized", text: "", store: store }
+  return { status: "ok", text: text, store: validated.store }
+}
+
+function storePins(store) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.items) || !Array.isArray(store.pinned))
+    return []
+  var byId = Object.create(null)
+  for (var i = 0; i < store.items.length; i++) {
+    var item = store.items[i]
+    if (item && typeof item.id === "string") byId[item.id] = item
+  }
+  var pins = []
+  for (var j = 0; j < store.pinned.length; j++) {
+    var found = byId[store.pinned[j]]
+    if (found) pins.push(found)
+  }
+  return pins
+}
+
+function findSavedItem(store, entry) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.items)) return ""
+  var normalized = normalizeEntry(entry)
+  if (!normalized) return ""
+  var keys = entryMatchKeys(normalized)
+  if (keys.length === 0) return ""
+  for (var i = 0; i < store.items.length; i++) {
+    var item = store.items[i]
+    if (item && typeof item.id === "string" && keysIntersect(keys, pinMatchKeys(item)))
+      return item.id
+  }
+  return ""
+}
+
+function matchingStoreItem(items, keys) {
+  for (var i = 0; i < items.length; i++) {
+    if (keysIntersect(keys, pinMatchKeys(items[i]))) return items[i]
+  }
+  return null
+}
+
+function dropUnreferencedFromStore(items, pinned, lists) {
+  var referenced = Object.create(null)
+  for (var p = 0; p < pinned.length; p++) referenced[pinned[p]] = true
+  for (var l = 0; l < lists.length; l++) {
+    var listItems = lists[l].items
+    for (var m = 0; m < listItems.length; m++) referenced[listItems[m]] = true
+  }
+  var kept = []
+  for (var i = 0; i < items.length; i++) {
+    if (referenced[items[i].id] === true) kept.push(items[i])
+  }
+  return kept
 }
 
 // Newest first. Oversized placeholders cannot be pinned: their payload is not retained.
-function addPin(pins, entry, options) {
-  var current = validatePins({ version: pinsFileVersion, pins: Array.isArray(pins) ? pins : [] })
-  if (current.status !== "ok") return current
+function pinEntry(store, entry, options) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store, itemId: "" }
   var settings = options || {}
-  var added = checkedPin({
-    entry: entry,
-    name: settings.name,
-    pinnedAt: settings.pinnedAt,
-    sourcePath: settings.sourcePath
-  })
-  if (added.status !== "ok") return pinsResult(added.status, current.pins)
-  var keys = pinMatchKeys(added.pin)
-  for (var i = 0; i < current.pins.length; i++) {
-    if (keysIntersect(keys, pinMatchKeys(current.pins[i]))) return pinsResult("duplicate", current.pins)
+  var taken = storeIdSet(current.store)
+  if (settings.id !== undefined && (!validStoreId(settings.id) || taken[settings.id] === true))
+    return { status: "invalid", store: store, itemId: "" }
+
+  var fields = checkedItemFields(entry, settings.name, settings.savedAt, settings.sourcePath)
+  if (fields.status !== "ok") return { status: fields.status, store: store, itemId: "" }
+
+  var keys = pinMatchKeys(fields.item)
+  var existing = matchingStoreItem(current.store.items, keys)
+  if (existing) {
+    if (current.store.pinned.indexOf(existing.id) >= 0)
+      return { status: "duplicate", store: store, itemId: "" }
+    if (current.store.pinned.length >= maxPins)
+      return { status: "full", store: store, itemId: "" }
+    return {
+      status: "ok",
+      store: {
+        items: current.store.items,
+        pinned: [existing.id].concat(current.store.pinned),
+        lists: current.store.lists
+      },
+      itemId: existing.id
+    }
   }
-  if (current.pins.length >= maxPins) return pinsResult("full", current.pins)
-  var next = validatePins({ version: pinsFileVersion, pins: [added.pin].concat(current.pins) })
-  return next.status === "ok" ? next : pinsResult(next.status, current.pins)
+
+  if (current.store.pinned.length >= maxPins)
+    return { status: "full", store: store, itemId: "" }
+  if (current.store.items.length >= maxSavedItems)
+    return { status: "items-full", store: store, itemId: "" }
+  if (fields.textLength > maxAggregateTextLength - current.aggregateTextLength)
+    return { status: "oversized", store: store, itemId: "" }
+
+  var itemId = settings.id !== undefined ? settings.id : nextStoreId("i", taken)
+  var item = {
+    id: itemId,
+    entry: fields.item.entry,
+    name: fields.item.name,
+    savedAt: fields.item.savedAt
+  }
+  if (fields.item.sourcePath) item.sourcePath = fields.item.sourcePath
+
+  return {
+    status: "ok",
+    store: {
+      items: [item].concat(current.store.items),
+      pinned: [itemId].concat(current.store.pinned),
+      lists: current.store.lists
+    },
+    itemId: itemId
+  }
 }
 
-function removePinAt(pins, index) {
-  var values = Array.isArray(pins) ? pins : []
-  var target = Number(index)
-  if (isNaN(target) || target < 0 || target >= values.length) return values.slice()
-  var next = values.slice()
-  next.splice(target, 1)
-  return next
+function pinItem(store, itemId) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof itemId !== "string" || !itemId) return { status: "missing", store: store }
+  var found = false
+  for (var i = 0; i < current.store.items.length; i++) {
+    if (current.store.items[i].id === itemId) {
+      found = true
+      break
+    }
+  }
+  if (!found) return { status: "missing", store: store }
+  if (current.store.pinned.indexOf(itemId) >= 0) return { status: "duplicate", store: store }
+  if (current.store.pinned.length >= maxPins) return { status: "full", store: store }
+  return {
+    status: "ok",
+    store: {
+      items: current.store.items,
+      pinned: [itemId].concat(current.store.pinned),
+      lists: current.store.lists
+    }
+  }
+}
+
+function unpinItem(store, itemId) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof itemId !== "string" || !itemId) return { status: "missing", store: store }
+  var pinIndex = current.store.pinned.indexOf(itemId)
+  if (pinIndex < 0) return { status: "missing", store: store }
+  var nextPinned = current.store.pinned.slice(0, pinIndex).concat(current.store.pinned.slice(pinIndex + 1))
+  var nextItems = dropUnreferencedFromStore(current.store.items, nextPinned, current.store.lists)
+  return {
+    status: "ok",
+    store: {
+      items: nextItems,
+      pinned: nextPinned,
+      lists: current.store.lists
+    }
+  }
 }
 
 // An empty name restores the default title. The payload never changes.
-function renamePin(pins, index, name) {
-  var values = Array.isArray(pins) ? pins : []
-  var target = Number(index)
-  if (isNaN(target) || target < 0 || target >= values.length) return pinsResult("invalid", values.slice())
-  var next = values.slice()
-  var renamed = {}
-  for (var key in values[target]) {
-    if (Object.prototype.hasOwnProperty.call(values[target], key)) renamed[key] = values[target][key]
+function renameItem(store, itemId, name) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof itemId !== "string" || !itemId) return { status: "missing", store: store }
+  var target = -1
+  for (var i = 0; i < current.store.items.length; i++) {
+    if (current.store.items[i].id === itemId) {
+      target = i
+      break
+    }
   }
-  renamed.name = normalizePinName(name)
-  next[target] = renamed
-  return pinsResult("ok", next)
+  if (target < 0) return { status: "missing", store: store }
+  var existing = current.store.items[target]
+  var updated = {
+    id: existing.id,
+    entry: existing.entry,
+    name: normalizePinName(name),
+    savedAt: existing.savedAt
+  }
+  if (existing.sourcePath) updated.sourcePath = existing.sourcePath
+  var nextItems = current.store.items.slice()
+  nextItems[target] = updated
+  return {
+    status: "ok",
+    store: {
+      items: nextItems,
+      pinned: current.store.pinned,
+      lists: current.store.lists
+    }
+  }
 }
 
-// The private image copy a pin owns, if any. Copied file URIs stay text and own nothing.
+function createList(store, name, options) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store, listId: "" }
+  var nameStatus = listNameStatus(current.store, name)
+  if (nameStatus !== "ok") return { status: nameStatus, store: store, listId: "" }
+
+  var settings = options || {}
+  if (!validTimestamp(settings.createdAt))
+    return { status: "invalid", store: store, listId: "" }
+  var taken = storeIdSet(current.store)
+  if (settings.id !== undefined && (!validStoreId(settings.id) || taken[settings.id] === true))
+    return { status: "invalid", store: store, listId: "" }
+  if (current.store.lists.length >= maxLists)
+    return { status: "lists-full", store: store, listId: "" }
+
+  var listId = settings.id !== undefined ? settings.id : nextStoreId("l", taken)
+  var created = {
+    id: listId,
+    name: normalizeListName(name),
+    createdAt: settings.createdAt,
+    items: []
+  }
+  return {
+    status: "ok",
+    store: {
+      items: current.store.items,
+      pinned: current.store.pinned,
+      lists: current.store.lists.concat([created])
+    },
+    listId: listId
+  }
+}
+
+function renameList(store, listId, name) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof listId !== "string" || !listId) return { status: "missing", store: store }
+  var target = -1
+  for (var i = 0; i < current.store.lists.length; i++) {
+    if (current.store.lists[i].id === listId) {
+      target = i
+      break
+    }
+  }
+  if (target < 0) return { status: "missing", store: store }
+  var nameStatus = listNameStatus(current.store, name, listId)
+  if (nameStatus !== "ok") return { status: nameStatus, store: store }
+
+  var existing = current.store.lists[target]
+  var nextLists = current.store.lists.slice()
+  nextLists[target] = {
+    id: existing.id,
+    name: normalizeListName(name),
+    createdAt: existing.createdAt,
+    items: existing.items.slice()
+  }
+  return {
+    status: "ok",
+    store: {
+      items: current.store.items,
+      pinned: current.store.pinned,
+      lists: nextLists
+    }
+  }
+}
+
+function deleteList(store, listId) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof listId !== "string" || !listId) return { status: "missing", store: store }
+  var target = -1
+  for (var i = 0; i < current.store.lists.length; i++) {
+    if (current.store.lists[i].id === listId) {
+      target = i
+      break
+    }
+  }
+  if (target < 0) return { status: "missing", store: store }
+  var nextLists = current.store.lists.slice(0, target).concat(current.store.lists.slice(target + 1))
+  var nextItems = dropUnreferencedFromStore(current.store.items, current.store.pinned, nextLists)
+  return {
+    status: "ok",
+    store: {
+      items: nextItems,
+      pinned: current.store.pinned,
+      lists: nextLists
+    }
+  }
+}
+
+function listDeletionCounts(store, listId) {
+  var empty = { total: 0, dropped: 0, kept: 0 }
+  if (!store || typeof store !== "object" || !Array.isArray(store.lists) || typeof listId !== "string" || !listId)
+    return empty
+  var target = null
+  var otherReferenced = Object.create(null)
+  var pinned = Array.isArray(store.pinned) ? store.pinned : []
+  for (var p = 0; p < pinned.length; p++) {
+    if (typeof pinned[p] === "string") otherReferenced[pinned[p]] = true
+  }
+  for (var l = 0; l < store.lists.length; l++) {
+    var list = store.lists[l]
+    if (!list || typeof list !== "object" || !Array.isArray(list.items)) continue
+    if (list.id === listId) {
+      target = list
+      continue
+    }
+    for (var m = 0; m < list.items.length; m++) {
+      if (typeof list.items[m] === "string") otherReferenced[list.items[m]] = true
+    }
+  }
+  if (!target) return empty
+  var total = 0
+  var kept = 0
+  var seenTarget = Object.create(null)
+  for (var i = 0; i < target.items.length; i++) {
+    var id = target.items[i]
+    if (typeof id !== "string" || seenTarget[id] === true) continue
+    seenTarget[id] = true
+    total++
+    if (otherReferenced[id] === true) kept++
+  }
+  return {
+    total: total,
+    dropped: total - kept,
+    kept: kept
+  }
+}
+
+function addEntryToList(store, listId, entry, options) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store, itemId: "" }
+  if (typeof listId !== "string" || !listId) return { status: "missing", store: store, itemId: "" }
+  var listIndex = -1
+  for (var l = 0; l < current.store.lists.length; l++) {
+    if (current.store.lists[l].id === listId) {
+      listIndex = l
+      break
+    }
+  }
+  if (listIndex < 0) return { status: "missing", store: store, itemId: "" }
+
+  var settings = options || {}
+  var taken = storeIdSet(current.store)
+  if (settings.id !== undefined && (!validStoreId(settings.id) || taken[settings.id] === true))
+    return { status: "invalid", store: store, itemId: "" }
+
+  var fields = checkedItemFields(entry, settings.name, settings.savedAt, settings.sourcePath)
+  if (fields.status !== "ok") return { status: fields.status, store: store, itemId: "" }
+
+  var targetList = current.store.lists[listIndex]
+  var keys = pinMatchKeys(fields.item)
+  var existing = matchingStoreItem(current.store.items, keys)
+  if (existing) {
+    if (targetList.items.indexOf(existing.id) >= 0)
+      return { status: "duplicate", store: store, itemId: "" }
+    if (targetList.items.length >= maxListItems)
+      return { status: "list-full", store: store, itemId: "" }
+    var reusedLists = current.store.lists.slice()
+    reusedLists[listIndex] = {
+      id: targetList.id,
+      name: targetList.name,
+      createdAt: targetList.createdAt,
+      items: [existing.id].concat(targetList.items)
+    }
+    return {
+      status: "ok",
+      store: {
+        items: current.store.items,
+        pinned: current.store.pinned,
+        lists: reusedLists
+      },
+      itemId: existing.id
+    }
+  }
+
+  if (targetList.items.length >= maxListItems)
+    return { status: "list-full", store: store, itemId: "" }
+  if (current.store.items.length >= maxSavedItems)
+    return { status: "items-full", store: store, itemId: "" }
+  if (fields.textLength > maxAggregateTextLength - current.aggregateTextLength)
+    return { status: "oversized", store: store, itemId: "" }
+
+  var itemId = settings.id !== undefined ? settings.id : nextStoreId("i", taken)
+  var item = {
+    id: itemId,
+    entry: fields.item.entry,
+    name: fields.item.name,
+    savedAt: fields.item.savedAt
+  }
+  if (fields.item.sourcePath) item.sourcePath = fields.item.sourcePath
+
+  var nextLists = current.store.lists.slice()
+  nextLists[listIndex] = {
+    id: targetList.id,
+    name: targetList.name,
+    createdAt: targetList.createdAt,
+    items: [itemId].concat(targetList.items)
+  }
+  return {
+    status: "ok",
+    store: {
+      items: [item].concat(current.store.items),
+      pinned: current.store.pinned,
+      lists: nextLists
+    },
+    itemId: itemId
+  }
+}
+
+function addItemToList(store, listId, itemId) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof listId !== "string" || !listId || typeof itemId !== "string" || !itemId)
+    return { status: "missing", store: store }
+  var listIndex = -1
+  for (var l = 0; l < current.store.lists.length; l++) {
+    if (current.store.lists[l].id === listId) {
+      listIndex = l
+      break
+    }
+  }
+  if (listIndex < 0) return { status: "missing", store: store }
+  var itemExists = false
+  for (var i = 0; i < current.store.items.length; i++) {
+    if (current.store.items[i].id === itemId) {
+      itemExists = true
+      break
+    }
+  }
+  if (!itemExists) return { status: "missing", store: store }
+
+  var targetList = current.store.lists[listIndex]
+  if (targetList.items.indexOf(itemId) >= 0) return { status: "duplicate", store: store }
+  if (targetList.items.length >= maxListItems) return { status: "list-full", store: store }
+
+  var nextLists = current.store.lists.slice()
+  nextLists[listIndex] = {
+    id: targetList.id,
+    name: targetList.name,
+    createdAt: targetList.createdAt,
+    items: [itemId].concat(targetList.items)
+  }
+  return {
+    status: "ok",
+    store: {
+      items: current.store.items,
+      pinned: current.store.pinned,
+      lists: nextLists
+    }
+  }
+}
+
+function removeFromList(store, listId, itemId) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  if (typeof listId !== "string" || !listId || typeof itemId !== "string" || !itemId)
+    return { status: "missing", store: store }
+  var listIndex = -1
+  for (var l = 0; l < current.store.lists.length; l++) {
+    if (current.store.lists[l].id === listId) {
+      listIndex = l
+      break
+    }
+  }
+  if (listIndex < 0) return { status: "missing", store: store }
+
+  var targetList = current.store.lists[listIndex]
+  var itemIndex = targetList.items.indexOf(itemId)
+  if (itemIndex < 0) return { status: "missing", store: store }
+
+  var nextListItems = targetList.items.slice(0, itemIndex).concat(targetList.items.slice(itemIndex + 1))
+  var nextLists = current.store.lists.slice()
+  nextLists[listIndex] = {
+    id: targetList.id,
+    name: targetList.name,
+    createdAt: targetList.createdAt,
+    items: nextListItems
+  }
+  var nextItems = dropUnreferencedFromStore(current.store.items, current.store.pinned, nextLists)
+  return {
+    status: "ok",
+    store: {
+      items: nextItems,
+      pinned: current.store.pinned,
+      lists: nextLists
+    }
+  }
+}
+
+function itemListIds(store, itemId) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.lists) || typeof itemId !== "string" || !itemId)
+    return []
+  var ids = []
+  for (var i = 0; i < store.lists.length; i++) {
+    var list = store.lists[i]
+    if (list && Array.isArray(list.items) && list.items.indexOf(itemId) >= 0) ids.push(list.id)
+  }
+  return ids
+}
+
+function listItems(store, listId) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.items) || !Array.isArray(store.lists)
+      || typeof listId !== "string" || !listId)
+    return []
+  var target = null
+  for (var i = 0; i < store.lists.length; i++) {
+    var list = store.lists[i]
+    if (list && list.id === listId) {
+      target = list
+      break
+    }
+  }
+  if (!target || !Array.isArray(target.items)) return []
+  var byId = Object.create(null)
+  for (var j = 0; j < store.items.length; j++) {
+    var item = store.items[j]
+    if (item && typeof item.id === "string") byId[item.id] = item
+  }
+  var items = []
+  for (var k = 0; k < target.items.length; k++) {
+    var found = byId[target.items[k]]
+    if (found) items.push(found)
+  }
+  return items
+}
+
+// The private image copy a saved item owns, if any. Copied file URIs stay text and own nothing.
 function pinImagePath(pin) {
   return pin && pin.entry && pin.entry.type === "image" ? String(pin.entry.path || "") : ""
 }
 
-function pinImageReferenced(pins, path) {
-  var values = Array.isArray(pins) ? pins : []
-  for (var i = 0; i < values.length; i++) {
-    if (path && pinImagePath(values[i]) === path) return true
+function storeImageReferenced(store, path) {
+  if (!path || typeof path !== "string" || !store || typeof store !== "object" || !Array.isArray(store.items))
+    return false
+  for (var i = 0; i < store.items.length; i++) {
+    if (pinImagePath(store.items[i]) === path) return true
   }
   return false
+}
+
+function releasedImagePaths(before, after) {
+  if (!before || typeof before !== "object" || !Array.isArray(before.items)
+      || !after || typeof after !== "object" || !Array.isArray(after.items))
+    return []
+  var paths = []
+  var seen = Object.create(null)
+  for (var i = 0; i < before.items.length; i++) {
+    var path = pinImagePath(before.items[i])
+    if (!path || seen[path] === true) continue
+    seen[path] = true
+    if (!storeImageReferenced(after, path)) paths.push(path)
+  }
+  return paths
 }
 
 // Remove every history copy of a pin. Unrecognized records are kept as they are.
@@ -1390,7 +2212,15 @@ if (typeof module !== "undefined") {
     maxPins: maxPins,
     maxPinNameLength: maxPinNameLength,
     maxPinsFileBytes: maxPinsFileBytes,
+    storeFileVersion: storeFileVersion,
+    maxLists: maxLists,
+    maxListItems: maxListItems,
+    maxSavedItems: maxSavedItems,
+    maxListNameLength: maxListNameLength,
+    reservedListName: reservedListName,
     normalizePinName: normalizePinName,
+    normalizeListName: normalizeListName,
+    listNameStatus: listNameStatus,
     pinMatchKeys: pinMatchKeys,
     pinnedKeySet: pinnedKeySet,
     pinKey: pinKey,
@@ -1398,12 +2228,28 @@ if (typeof module !== "undefined") {
     findPinByKey: findPinByKey,
     validatePins: validatePins,
     parsePins: parsePins,
-    serializePins: serializePins,
-    addPin: addPin,
-    removePinAt: removePinAt,
-    renamePin: renamePin,
+    emptyStore: emptyStore,
+    validateStore: validateStore,
+    parseStore: parseStore,
+    serializeStore: serializeStore,
+    storePins: storePins,
+    findSavedItem: findSavedItem,
+    pinEntry: pinEntry,
+    pinItem: pinItem,
+    unpinItem: unpinItem,
+    renameItem: renameItem,
+    createList: createList,
+    renameList: renameList,
+    deleteList: deleteList,
+    listDeletionCounts: listDeletionCounts,
+    addEntryToList: addEntryToList,
+    addItemToList: addItemToList,
+    removeFromList: removeFromList,
+    itemListIds: itemListIds,
+    listItems: listItems,
     pinImagePath: pinImagePath,
-    pinImageReferenced: pinImageReferenced,
+    storeImageReferenced: storeImageReferenced,
+    releasedImagePaths: releasedImagePaths,
     removePinnedFromHistory: removePinnedFromHistory,
     preparePins: preparePins,
     clearHistoryMessage: clearHistoryMessage,

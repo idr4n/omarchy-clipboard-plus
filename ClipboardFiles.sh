@@ -293,8 +293,9 @@ case $1 in
     exec head -c "$((max_pins_bytes + 1))" -- "$pins_file"
     ;;
   write-pins)
-    # The complete file arrives on stdin and replaces the pins file atomically: a
-    # private staging file in the same directory is checked, then renamed over it.
+    # The complete version-2 store arrives on stdin and replaces the pins file
+    # atomically: a private staging file in the same directory is checked, then
+    # renamed over it.
     mkdir -p -- "$state_directory" || fail 'Unable to create the state directory.'
     # A write killed outright cannot remove its staging file. Sweep this user's
     # stale ones; a minute's age spares a concurrent writer's file.
@@ -305,8 +306,9 @@ case $1 in
     size=$(stat -c '%s' -- "$staging_file") || fail 'Unable to stage pinned entries.'
     (( size > 0 )) || fail 'Received no pinned entries.'
     (( size <= max_pins_bytes )) || fail 'Pinned entries exceed the 4 MiB limit.'
-    # A truncated transfer cannot pass: the document must be complete JSON.
-    jq -e 'type == "object" and .version == 1 and (.pins | type == "array")' -- "$staging_file" > /dev/null 2>&1 \
+    # A truncated transfer or older format cannot pass: the document must be a
+    # complete version-2 store with items, pinned, and lists arrays.
+    jq -e 'type == "object" and .version == 2 and (.items | type == "array") and (.pinned | type == "array") and (.lists | type == "array")' -- "$staging_file" > /dev/null 2>&1 \
       || fail 'Received pinned entries are not a complete pins document.'
     sync -- "$staging_file" || fail 'Unable to flush pinned entries.'
     abort_if_interrupted
