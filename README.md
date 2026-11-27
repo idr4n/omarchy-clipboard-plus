@@ -72,6 +72,40 @@ excluded from Text; image URLs remain Links, not local image previews.
 Classification makes no network requests. Copy, paste, edit, and `Alt+Enter`
 retain the original clipboard value and existing history-index actions.
 
+### Link favicons
+
+Link rows show the site's favicon on their round avatar, and the preview card
+shows it larger next to the host. Until it loads, or when a site has none, the
+link icon stays. This is Clipboard Plus's only network feature, and it follows
+fixed rules:
+
+- Only explicit `http://` and `https://` URLs on the default port or an explicit
+  `:443`/`:80` qualify, and only when the host is an ASCII DNS name (Punycode
+  allowed). Bare domains such as `example.com/docs` or `README.md`, IP addresses,
+  URLs with user information, single-label hosts, and special-use names
+  (`localhost`, `.local`, `.lan`, `.home`, `.internal`, `.corp`, `.home.arpa`,
+  `.onion`, `.test`, `.example`, `.invalid`, and similar) are never contacted.
+- Only the host is used. The request is always
+  `GET https://<host>/favicon.ico` on port 443, even for an `http://` link; the
+  copied path, query, and fragment are never sent. Requests carry no cookies,
+  credentials, or referer, use a generic user agent, ignore proxy settings, and
+  verify TLS against the system CAs.
+- **Displaying a link row tells that host, through DNS, TLS, and the request,
+  that its name was copied.** Only rows actually scrolled into view are
+  requested, one at a time.
+- Hosts that resolve to any private, loopback, link-local, CGNAT, NAT64, 6to4,
+  Teredo, or otherwise non-global address are refused. At most two HTTPS
+  redirects to port 443 are followed, each checked again in full. Each fetch
+  ends after 3 seconds, and responses over 256 KiB are refused.
+- Only PNG files are kept: a valid PNG of at most 512×512 pixels as-is, or the
+  best frame of an ICO file converted to PNG. Other formats count as no favicon.
+
+Favicons are cached privately (directory 700, files 600) in
+`$XDG_CACHE_HOME/clipboard-plus/favicons/` (`~/.cache/clipboard-plus/favicons/`
+by default) for 30 days; a missing favicon is remembered for a day and a network
+failure for 10 minutes. The cache keeps at most 500 hosts and 10 MiB, and
+deleting the folder is always safe.
+
 ## Color formats
 
 The Colors filter recognizes whole color values, including:
@@ -100,7 +134,7 @@ all numeric or all percentages; modern space notation permits mixed channels.
 
 No extra packages or persistent background services are required. Screen color
 picking uses Omarchy's bundled `hyprpicker`; image editing uses its bundled
-Omasnap annotator. Image saving and image pinning use the system Python 3
+Omasnap annotator. Image saving, image pinning, and link favicons use the system Python 3
 standard library.
 
 ## Install
@@ -294,7 +328,9 @@ The plugin:
 - stores edited text as a new stock-format history entry and invokes it by
   history index, and sends pinned text to `wl-copy` on standard input, so
   clipboard contents are not exposed through process arguments;
-- makes no network requests;
+- makes network requests only to fetch link favicons, under the rules in
+  [Link favicons](#link-favicons), and caches them in
+  `~/.cache/clipboard-plus/favicons/`;
 - requests no elevated privileges; and
 - starts no persistent watcher, service, installer, or second Quickshell
   instance.
@@ -317,8 +353,9 @@ omarchy plugin remove io.github.idr4n.clipboard-plus
 ## Development
 
 Run the manifest validator, QML linter, model tests, and helper tests from the
-repository root. `tests/clipboard-files.sh` also runs the Python copy and
-pinned-image regressions:
+repository root. `tests/clipboard-files.sh` also runs the Python copy,
+pinned-image, and favicon regressions; the favicon tests need `openssl` for a
+throwaway test CA and use only a loopback TLS server, never the internet:
 
 ```sh
 omarchy plugin validate .

@@ -664,5 +664,9 @@ interpreter=/usr/bin/python3
 [[ -x $interpreter ]] || fail 'The system Python 3 interpreter is unavailable.'
 "$interpreter" -I -S -B "$repository/tests/clipboard-copy.py" || fail 'Copy helper regressions failed.'
 "$interpreter" -I -S -B "$repository/tests/clipboard-pins.py" || fail 'Pinned-image helper regressions failed.'
+# The favicon helper's regressions use a loopback TLS server and a throwaway test CA
+# (openssl); none of them contacts the internet.
+command -v openssl > /dev/null || fail 'openssl is required for the favicon helper regressions.'
+"$interpreter" -I -S -B "$repository/tests/clipboard-favicon.py" || fail 'Favicon helper regressions failed.'
 
 printf 'Clipboard file safety regressions passed.\n'

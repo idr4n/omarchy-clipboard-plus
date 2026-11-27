@@ -553,6 +553,82 @@ function linkDomain(text) {
   return domain ? domain[1].toLowerCase() : ""
 }
 
+// Link favicons (docs/clipboard-layout-pins/spec.md, slice 3). ClipboardFavicon.py
+// applies the same host rules again; these keep ineligible rows from ever queuing a
+// request. Special-use suffixes are single labels; `.home.arpa` is covered by `arpa`.
+var faviconSpecialSuffixes = {
+  localhost: true, local: true, localdomain: true, internal: true, intranet: true, lan: true,
+  home: true, corp: true, "private": true, arpa: true, onion: true, test: true, example: true, invalid: true
+}
+
+// An eligible lowercase ASCII DNS name, or "". IP literals never qualify: the last
+// label must be alphabetic or Punycode.
+function faviconHostName(value) {
+  var host = String(value === undefined || value === null ? "" : value)
+  // ASCII is checked before lowercasing: case mapping turns some non-ASCII
+  // characters (the Kelvin sign, for one) into ASCII letters.
+  if (!host || host.length > 254 || !/^[A-Za-z0-9.-]+$/.test(host)) return ""
+  if (host.charAt(host.length - 1) === ".") host = host.slice(0, -1)
+  host = host.toLowerCase()
+  if (!host || host.length > 253) return ""
+  var labels = host.split(".")
+  if (labels.length < 2) return ""
+  for (var i = 0; i < labels.length; i++) {
+    if (!/^[a-z0-9-]{1,63}$/.test(labels[i]) || labels[i].charAt(0) === "-" || labels[i].charAt(labels[i].length - 1) === "-")
+      return ""
+  }
+  var top = labels[labels.length - 1]
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(top)) return ""
+  if (Object.prototype.hasOwnProperty.call(faviconSpecialSuffixes, top)) return ""
+  return host
+}
+
+// The host whose favicon a link row may show: only explicit http(s) URLs on the
+// default port or an explicit :443/:80, never bare domains or user information.
+function faviconHost(text) {
+  var source = String(text || "")
+  if (source.length > displayTextLimit) return ""
+  var value = source.trim()
+  if (!value || /[\s\u0000-\u001f\u007f"'<>\\]/.test(value)) return ""
+  var url = value.match(/^https?:\/\/([^/?#]+)(?:[/?#].*)?$/)
+  if (!url || url[1].indexOf("@") >= 0) return ""
+  var authority = url[1].match(/^([^:]+)(?::(443|80))?$/)
+  return authority ? faviconHostName(authority[1]) : ""
+}
+
+// The favicon cache directory ClipboardFavicon.py uses: absolute XDG_CACHE_HOME,
+// else HOME/.cache. Anything not canonical yields "" and disables favicons.
+function faviconDirectory(cacheHome, home) {
+  var base = String(cacheHome || "")
+  if (base.charAt(0) !== "/") {
+    var user = String(home || "")
+    if (user.charAt(0) !== "/") return ""
+    base = user.replace(/\/+$/, "") + "/.cache"
+  }
+  base = base.replace(/\/+$/, "")
+  if (!base || /[\u0000-\u001f\u007f]/.test(base) || base.indexOf("//") >= 0
+      || (base + "/").indexOf("/./") >= 0 || (base + "/").indexOf("/../") >= 0) return ""
+  return base + "/clipboard-plus/favicons"
+}
+
+function validFaviconFile(name) {
+  return typeof name === "string" && /^[0-9a-f]{64}-[0-9a-f]{16}\.png$/.test(name)
+}
+
+// The helper's one JSON line: ok with a valid basename, none, or retry. Anything
+// else, including a failed exit, counts as retry.
+function faviconResult(exitCode, output) {
+  var retry = { status: "retry", file: "" }
+  var text = String(output || "")
+  if (exitCode !== 0 || text.length > 512 || !/^[^\n]+\n$/.test(text)) return retry
+  var value
+  try { value = JSON.parse(text) } catch (e) { return retry }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return retry
+  if (value.status === "ok") return validFaviconFile(value.file) ? { status: "ok", file: value.file } : retry
+  if (value.status === "none") return { status: "none", file: "" }
+  return retry
+}
+
 function normalizedTypeFilter(value) {
   var filter = String(value || "all").toLowerCase()
   return filter === "text" || filter === "links" || filter === "images" || filter === "colors" ? filter : "all"
@@ -607,6 +683,7 @@ function prepareEntryRow(normalized, index) {
     fileCount: allPaths.length,
     directory: directory.slice(0, displayTextLimit),
     linkDomain: domain,
+    faviconHost: domain ? faviconHost(normalized.text) : "",
     matchKeys: entryMatchKeys(normalized),
     pinned: false,
     pinIndex: -1,
@@ -1250,6 +1327,11 @@ if (typeof module !== "undefined") {
     entryCountLabel: entryCountLabel,
     previewCaption: previewCaption,
     entryText: entryText,
-    textPreview: textPreview
+    textPreview: textPreview,
+    faviconHostName: faviconHostName,
+    faviconHost: faviconHost,
+    faviconDirectory: faviconDirectory,
+    validFaviconFile: validFaviconFile,
+    faviconResult: faviconResult
   }
 }

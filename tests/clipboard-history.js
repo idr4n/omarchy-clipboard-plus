@@ -337,6 +337,64 @@ const boundedLink = "https://example.com/".padEnd(8192, "a");
 const boundedLinkRows = history.prepareRows(parsedEntries([boundedLink, boundedLink + "a"]));
 assert.deepEqual(history.displayRows(boundedLinkRows, "", 50, "links").map((row) => row.index), [0]);
 
+// Favicons: only explicit http(s) URLs to an eligible DNS name on the default port
+// or :443/:80. Bare domains, IP literals, user information, single labels, and
+// special-use suffixes never queue a request.
+assert.deepEqual(preparedLinks.map((row) => row.faviconHost),
+  ["", "example.com", "", "", "", "", "", "example.com", "", "", ""]);
+for (const [text, host] of [
+  ["https://GitHub.com/idr4n/repo?tab=readme#top", "github.com"],
+  ["http://news.ycombinator.com/item?id=1", "news.ycombinator.com"],
+  ["https://docs.python.org:443/3/", "docs.python.org"],
+  ["http://example.org:80", "example.org"],
+  ["https://www.example.co.uk./path", "www.example.co.uk"],
+  ["https://xn--bcher-kva.xn--tckwe/", "xn--bcher-kva.xn--tckwe"],
+  ["https://a-b.c-d.dev", "a-b.c-d.dev"],
+]) assert.equal(history.faviconHost(text), host, text);
+for (const text of [
+  "example.com", "example.com/docs", "README.md", "module.py", "os.path",
+  "https://example.com:8443/", "https://example.com:0443/", "https://example.com:/",
+  "https://user@example.com/", "https://user:secret@example.com/",
+  "https://127.0.0.1/", "http://192.168.1.1/admin", "https://[2606:4700::1]/", "https://0x7f.1/",
+  "https://1.2.3.4./", "https://localhost/", "http://localhost:3000/", "https://intranet/",
+  "https://app.localhost/", "https://printer.local/", "https://nas.lan/", "https://router.home/",
+  "https://db.internal/", "https://box.localdomain/", "https://srv.corp/", "https://srv.intranet/",
+  "https://x.private/", "https://nas.home.arpa/", "https://1.0.0.127.in-addr.arpa/",
+  "https://hidden.onion/", "https://site.test/", "https://site.example/", "https://site.invalid/",
+  "https://例え.テスト/", "https://bücher.de/", "https://Kelvin.com/", "https://-bad.com/",
+  "https://bad-.com/", "https://a..com/", "https://.com/", "https://example.c/", "https://example.123/",
+  "https://" + "a".repeat(64) + ".com/", "https://" + ("a".repeat(60) + ".").repeat(5) + "com/",
+  "ftp://example.com/", "https://example.com/ path", "see https://example.com",
+]) assert.equal(history.faviconHost(text), "", text);
+assert.equal(history.faviconHostName("Example.COM."), "example.com");
+assert.equal(history.faviconHostName("example.com.."), "");
+assert.equal(history.faviconHostName(null), "");
+assert.equal(history.faviconHostName("a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(57) + ".com"),
+  "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(57) + ".com");
+assert.equal(history.faviconHostName("a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(58) + ".com"), "");
+
+assert.equal(history.faviconDirectory("/home/me/.cache", "/home/me"), "/home/me/.cache/clipboard-plus/favicons");
+assert.equal(history.faviconDirectory("/var/cache/me//", "/home/me"), "/var/cache/me/clipboard-plus/favicons");
+assert.equal(history.faviconDirectory("", "/home/me/"), "/home/me/.cache/clipboard-plus/favicons");
+assert.equal(history.faviconDirectory("relative/cache", "/home/me"), "/home/me/.cache/clipboard-plus/favicons");
+for (const [cache, home] of [["", ""], ["", "relative"], ["/", "/home/me"], ["/a//b", "/home/me"],
+  ["/a/./b", "/home/me"], ["/a/../b", "/home/me"], ["/a/..", "/home/me"], ["/a\nb", "/home/me"]])
+  assert.equal(history.faviconDirectory(cache, home), "", JSON.stringify([cache, home]));
+
+const faviconName = "a".repeat(64) + "-" + "0123456789abcdef" + ".png";
+assert.ok(history.validFaviconFile(faviconName));
+for (const name of ["", "../" + faviconName, faviconName + "\n", faviconName.toUpperCase(), "a".repeat(64) + ".png",
+  "a".repeat(64) + "-0123456789abcdef.svg", "/tmp/" + faviconName, null])
+  assert.equal(history.validFaviconFile(name), false, String(name));
+assert.deepEqual(history.faviconResult(0, '{"status": "ok", "file": "' + faviconName + '"}\n'), { status: "ok", file: faviconName });
+assert.deepEqual(history.faviconResult(0, '{"status": "none"}\n'), { status: "none", file: "" });
+assert.deepEqual(history.faviconResult(0, '{"status": "retry"}\n'), { status: "retry", file: "" });
+for (const [code, output] of [
+  [1, '{"status": "none"}\n'], [-1, ""], [0, ""], [0, '{"status": "none"}'], [0, '{"status": "none"}\n{"status": "none"}\n'],
+  [0, '{"status": "ok", "file": "../../etc/passwd"}\n'], [0, '{"status": "ok"}\n'], [0, "[]\n"], [0, "null\n"],
+  [0, '{"status": "maybe"}\n'], [0, "not json\n"],
+]) assert.equal(history.faviconResult(code, output).status, "retry", JSON.stringify([code, output]));
+
 const unicodeLines = " alpha\tbeta\r\nγ\u00a0δ\r猫\u2028🙂\u2029last\n";
 const beyondPreview = "first\n" + "word ".repeat(3000) + "\nlast";
 const metadataEntries = parsedEntries([

@@ -108,6 +108,24 @@ Item {
     { id: "lowercase", label: "Lowercase", aliases: ["lower"], transform: true }
   ]
 
+  // Link favicons (docs/clipboard-layout-pins/spec.md, slice 3). The session map
+  // (host -> { status, file, expires }) keeps scrolling and filtering from respawning
+  // the helper; ClipboardFavicon.py keeps the persistent cache. One helper runs at a
+  // time, fed only by link rows inside the visible list area, and it never takes the
+  // overlay's external-action state.
+  readonly property string faviconDirectory: ClipboardHistory.faviconDirectory(
+    Quickshell.env("XDG_CACHE_HOME"), Quickshell.env("HOME"))
+  readonly property int faviconQueueLimit: 20
+  readonly property int faviconTimeout: 5000
+  readonly property int faviconMapLimit: 1000
+  readonly property var faviconLifetimes: ({ ok: 86400000, none: 3600000, retry: 600000 })
+  property var faviconStates: ({})
+  property int faviconRevision: 0
+  property var faviconQueue: []
+  property var faviconJob: null
+  property string faviconJobHost: ""
+  property int faviconGeneration: 0
+
   property int externalGeneration: 0
   property bool externalBusy: false
   property var externalContext: null
@@ -118,6 +136,7 @@ Item {
   onHistoryReadInFlightChanged: if (root.historyReadInFlight) root.invalidateEntryActions()
   onHistoryWritePendingChanged: if (root.historyWritePending) root.invalidateEntryActions()
   onOpenedChanged: if (!root.opened) {
+    root.stopFavicons()
     root.cancelRename(false)
     root.closeActions(false)
     root.cancelExternalAction()
@@ -695,6 +714,7 @@ Item {
         colorRgb: color ? color.rgb : "",
         colorHsl: color ? color.hsl : "",
         linkDomain: row.linkDomain || "",
+        faviconHost: row.faviconHost || "",
         path: row.path,
         mime: row.mime,
         historyIndex: row.index,
@@ -1123,6 +1143,115 @@ Item {
 
   function filesHelper() {
     return ClipboardHistory.decodeFileUri(String(Qt.resolvedUrl("ClipboardFiles.sh")))
+  }
+
+  function faviconHelper() {
+    return ClipboardHistory.decodeFileUri(String(Qt.resolvedUrl("ClipboardFavicon.py")))
+  }
+
+  function faviconState(host) {
+    return host && Object.prototype.hasOwnProperty.call(root.faviconStates, host) ? root.faviconStates[host] : null
+  }
+
+  // A file URL only for a validated basename inside the validated cache directory.
+  // REVISION is faviconRevision, so bindings re-evaluate when the map changes.
+  function faviconSource(host, revision) {
+    var state = root.faviconState(host)
+    if (!state || state.status !== "ok" || !root.faviconDirectory || !ClipboardHistory.validFaviconFile(state.file)) return ""
+    return Util.fileUrl(root.faviconDirectory + "/" + state.file)
+  }
+
+  function faviconKnown(host) {
+    var state = root.faviconState(host)
+    return !!state && Date.now() < state.expires
+  }
+
+  function setFaviconState(host, result) {
+    var states = root.faviconStates
+    if (!Object.prototype.hasOwnProperty.call(states, host) && Object.keys(states).length >= root.faviconMapLimit) states = {}
+    states[host] = { status: result.status, file: result.file, expires: Date.now() + root.faviconLifetimes[result.status] }
+    root.faviconStates = states
+    root.faviconRevision++
+  }
+
+  function scheduleFaviconScan() {
+    if (root.opened && root.faviconDirectory && !faviconScanTimer.running) faviconScanTimer.start()
+  }
+
+  // Queue the link rows whose delegates intersect the visible list area, top to
+  // bottom. Cache-buffer delegates lie outside it; hosts that scrolled away before
+  // their turn drop out of the queue and are asked for again when they return.
+  function scanVisibleFavicons() {
+    if (!root.opened || !root.faviconDirectory) return
+    var top = resultList.contentY
+    var bottom = top + resultList.height
+    var items = resultList.contentItem.children
+    var found = []
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i]
+      if (!item || !item.visible || !item.faviconHost || item.index === undefined) continue
+      if (item.index < 0 || item.index >= displayModel.count || displayModel.get(item.index).faviconHost !== item.faviconHost) continue
+      if (item.y + item.height <= top || item.y >= bottom) continue
+      found.push({ y: item.y, host: item.faviconHost })
+    }
+    found.sort(function(a, b) { return a.y - b.y })
+    var queue = []
+    for (var j = 0; j < found.length && queue.length < root.faviconQueueLimit; j++) {
+      var host = found[j].host
+      if (host === root.faviconJobHost || root.faviconKnown(host) || queue.indexOf(host) >= 0) continue
+      queue.push(host)
+    }
+    root.faviconQueue = queue
+    root.startNextFavicon()
+  }
+
+  function startNextFavicon() {
+    if (root.faviconJob || !root.opened) return
+    var queue = root.faviconQueue.slice()
+    var host = ""
+    while (queue.length > 0 && !host) {
+      var next = queue.shift()
+      if (!root.faviconKnown(next)) host = next
+    }
+    root.faviconQueue = queue
+    if (!host) return
+    var generation = root.faviconGeneration
+    // The host travels on standard input; argv holds only fixed flags.
+    var job = externalProcessComponent.createObject(root, {
+      phase: "favicon",
+      input: host + "\n",
+      timeout: root.faviconTimeout,
+      // env reports a missing interpreter through its exit status, like the other jobs.
+      command: ["/usr/bin/env", "/usr/bin/python3", "-I", "-S", "-B", root.faviconHelper(), "fetch"],
+      callback: function(exitCode, output, errors) { root.finishFavicon(generation, host, exitCode, output) }
+    })
+    if (!job) {
+      root.setFaviconState(host, { status: "retry", file: "" })
+      return
+    }
+    root.faviconJob = job
+    root.faviconJobHost = host
+    job.requested = true
+    job.running = true
+  }
+
+  function finishFavicon(generation, host, exitCode, output) {
+    if (generation !== root.faviconGeneration) return
+    root.faviconJob = null
+    root.faviconJobHost = ""
+    root.setFaviconState(host, ClipboardHistory.faviconResult(exitCode, output))
+    Qt.callLater(root.startNextFavicon)
+  }
+
+  // Closing the overlay stops the helper and clears the queue; the map is kept.
+  function stopFavicons() {
+    var job = root.faviconJob
+    root.faviconGeneration++
+    root.faviconJob = null
+    root.faviconJobHost = ""
+    root.faviconQueue = []
+    faviconScanTimer.stop()
+    if (job && job.running) job.signal(9)
   }
 
   function runFileOperation(context, phase, operation, operands) {
@@ -1892,6 +2021,15 @@ Item {
     }
   }
 
+  // Throttles favicon scans while scrolling; never restarted, so a continuous
+  // scroll still queues the rows it rests on every interval.
+  Timer {
+    id: faviconScanTimer
+    interval: 150
+    repeat: false
+    onTriggered: root.scanVisibleFavicons()
+  }
+
   Timer {
     id: historyReloadTimer
     interval: 75
@@ -2240,6 +2378,9 @@ Item {
                 // stale index ("DelegateModel::cancel: index out range") and that stops
                 // cache pre-creation. The list holds at most ~110 simple rows.
                 cacheBuffer: 0
+                onContentYChanged: root.scheduleFaviconScan()
+                onHeightChanged: root.scheduleFaviconScan()
+                onCountChanged: root.scheduleFaviconScan()
 
                 // Captions appear only when a pin matches; without pins every row's section is
                 // empty and its caption has no height. The section property itself never
@@ -2275,6 +2416,7 @@ Item {
                   required property string previewImage
                   required property color swatchColor
                   required property string colorHex
+                  required property string faviconHost
                   required property bool pinned
                   required property int pinIndex
 
@@ -2308,6 +2450,7 @@ Item {
 
                       readonly property bool isColor: row.colorHex.length > 0
                       readonly property bool pictured: thumbnail.status === Image.Ready
+                      readonly property bool favicon: rowFavicon.status === Image.Ready
 
                       Rectangle {
                         anchors.fill: parent
@@ -2320,10 +2463,26 @@ Item {
                         anchors.centerIn: parent
                         width: Math.round(parent.width * 0.45)
                         height: width
-                        visible: !avatar.isColor && !avatar.pictured
+                        visible: !avatar.isColor && !avatar.pictured && !avatar.favicon
                         name: row.previewImage ? "image" : (row.entryType === "link" ? "link" : (row.entryType === "file" ? "folder" : "text"))
                         color: row.contentColor
                         opacity: 0.85
+                      }
+
+                      // The site's favicon, centered on the tinted circle in place of the
+                      // link icon; until it loads, or if it fails, the link icon stays.
+                      Image {
+                        id: rowFavicon
+                        anchors.centerIn: parent
+                        width: Math.round(parent.width * 0.5)
+                        height: width
+                        visible: avatar.favicon && !avatar.isColor && !avatar.pictured
+                        source: row.entryType === "link" ? root.faviconSource(row.faviconHost, root.faviconRevision) : ""
+                        sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
+                        sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
+                        fillMode: Image.PreserveAspectFit
+                        asynchronous: true
+                        smooth: true
                       }
 
                       Image {
@@ -2604,10 +2763,67 @@ Item {
                 anchors.bottomMargin: Style.space(12)
                 clip: true
 
+                // Links: the site's favicon (link icon until it loads or if it fails)
+                // next to the host, above the URL.
+                Row {
+                  id: previewLinkHeader
+                  readonly property bool shown: !!previewPane.activeRow && previewPane.activeRow.entryType === "link"
+                  readonly property bool favicon: previewFavicon.status === Image.Ready
+                  visible: shown
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  height: shown ? Style.space(32) : 0
+                  spacing: Style.space(10)
+
+                  Item {
+                    width: parent.height
+                    height: parent.height
+
+                    Image {
+                      id: previewFavicon
+                      anchors.fill: parent
+                      visible: previewLinkHeader.favicon
+                      source: previewLinkHeader.shown
+                        ? root.faviconSource(previewPane.activeRow.faviconHost, root.faviconRevision) : ""
+                      sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
+                      sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
+                      fillMode: Image.PreserveAspectFit
+                      asynchronous: true
+                      smooth: true
+                    }
+
+                    HugeIcon {
+                      anchors.centerIn: parent
+                      width: Math.round(parent.width * 0.75)
+                      height: width
+                      visible: !previewLinkHeader.favicon
+                      name: "link"
+                      opacity: 0.85
+                    }
+                  }
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(0, parent.width - parent.height - parent.spacing)
+                    text: previewLinkHeader.shown ? previewPane.activeRow.linkDomain : ""
+                    textFormat: Text.PlainText
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.heading
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+                }
+
                 Flickable {
                   id: compactTextScroll
                   visible: previewPane.activeRow && !previewPane.activeRow.previewImage && !previewPane.activeRow.colorHex
-                  anchors.fill: parent
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  anchors.top: previewLinkHeader.shown ? previewLinkHeader.bottom : parent.top
+                  anchors.topMargin: previewLinkHeader.shown ? Style.space(12) : 0
                   clip: true
                   contentWidth: width
                   contentHeight: Math.max(height, compactPreviewText.implicitHeight)
