@@ -558,6 +558,63 @@ function normalizedTypeFilter(value) {
   return filter === "text" || filter === "links" || filter === "images" || filter === "colors" ? filter : "all"
 }
 
+// One display row for a normalized entry. Metadata comes from the complete entry;
+// search and preview text use a bounded prefix.
+function prepareEntryRow(normalized, index) {
+  var entry = cappedEntry(normalized)
+
+  var paths = filePaths(entry)
+  var isFile = paths.length > 0
+  var allPaths = isFile && entry !== normalized ? filePaths(normalized) : paths
+  var isImage = entry.type === "image"
+  var isOversized = entry.type === "text" && entry.oversized === true
+  var isImageFile = isFile && allPaths.length === 1 && isImagePath(paths[0])
+  var color = entry.type === "text" && !isOversized ? String(entry.color || "") : ""
+  var domain = !isImage && !isOversized && !isFile && !color ? linkDomain(normalized.text) : ""
+
+  var previewPath = isImage ? String(entry.path || "") : (isImageFile ? paths[0] : "")
+  var wordCount = null
+  var lineCount = null
+  if (!isImage && !isOversized && !isFile) {
+    wordCount = 0
+    lineCount = 1
+    var words = /\S+/g
+    var breaks = /\r\n|[\r\n\u2028\u2029]/g
+    while (words.test(normalized.text)) wordCount++
+    while (breaks.test(normalized.text)) lineCount++
+  }
+  var directory = ""
+  for (var j = 0; j < allPaths.length; j++) {
+    var parent = allPaths[j].slice(0, allPaths[j].lastIndexOf("/")) || "/"
+    if (j === 0) directory = parent
+    else if (parent !== directory) {
+      directory = ""
+      break
+    }
+  }
+  return {
+    entryType: isOversized ? "oversized" : (color ? "color" : (isFile ? "file" : (domain ? "link" : entry.type))),
+    fullText: isImage ? "" : fullText(entry),
+    previewText: isFile ? (allPaths.length === 1 ? fileName(paths[0]) : allPaths.length + " files") : previewText(entry),
+    previewImage: previewPath,
+    color: color,
+    colorDetails: color ? colorDetails(normalized.text) : null,
+    path: isImage ? String(entry.path || "") : (isFile && allPaths.length === 1 ? paths[0] : ""),
+    mime: isImage ? String(entry.mime || "image/png") : "text/plain",
+    searchText: searchableText(entry).toLowerCase(),
+    wordCount: wordCount,
+    lineCount: lineCount,
+    fileCount: allPaths.length,
+    directory: directory.slice(0, displayTextLimit),
+    linkDomain: domain,
+    matchKeys: entryMatchKeys(normalized),
+    pinned: false,
+    pinIndex: -1,
+    name: "",
+    index: index
+  }
+}
+
 // Prepare one bounded snapshot per history change. Searching it must not recount
 // complete payloads or derive metadata from the truncated preview.
 function prepareRows(history) {
@@ -569,54 +626,7 @@ function prepareRows(history) {
   for (var i = 0; i < count; i++) {
     var normalized = normalizeEntry(values[i])
     if (!normalized) continue
-    var entry = cappedEntry(normalized)
-
-    var paths = filePaths(entry)
-    var isFile = paths.length > 0
-    var allPaths = isFile && entry !== normalized ? filePaths(normalized) : paths
-    var isImage = entry.type === "image"
-    var isOversized = entry.type === "text" && entry.oversized === true
-    var isImageFile = isFile && allPaths.length === 1 && isImagePath(paths[0])
-    var color = entry.type === "text" && !isOversized ? String(entry.color || "") : ""
-    var domain = !isImage && !isOversized && !isFile && !color ? linkDomain(normalized.text) : ""
-
-    var previewPath = isImage ? String(entry.path || "") : (isImageFile ? paths[0] : "")
-    var wordCount = null
-    var lineCount = null
-    if (!isImage && !isOversized && !isFile) {
-      wordCount = 0
-      lineCount = 1
-      var words = /\S+/g
-      var breaks = /\r\n|[\r\n\u2028\u2029]/g
-      while (words.test(normalized.text)) wordCount++
-      while (breaks.test(normalized.text)) lineCount++
-    }
-    var directory = ""
-    for (var j = 0; j < allPaths.length; j++) {
-      var parent = allPaths[j].slice(0, allPaths[j].lastIndexOf("/")) || "/"
-      if (j === 0) directory = parent
-      else if (parent !== directory) {
-        directory = ""
-        break
-      }
-    }
-    rows.push({
-      entryType: isOversized ? "oversized" : (color ? "color" : (isFile ? "file" : (domain ? "link" : entry.type))),
-      fullText: isImage ? "" : fullText(entry),
-      previewText: isFile ? (allPaths.length === 1 ? fileName(paths[0]) : allPaths.length + " files") : previewText(entry),
-      previewImage: previewPath,
-      color: color,
-      colorDetails: color ? colorDetails(normalized.text) : null,
-      path: isImage ? String(entry.path || "") : (isFile && allPaths.length === 1 ? paths[0] : ""),
-      mime: isImage ? String(entry.mime || "image/png") : "text/plain",
-      searchText: searchableText(entry).toLowerCase(),
-      wordCount: wordCount,
-      lineCount: lineCount,
-      fileCount: allPaths.length,
-      directory: directory.slice(0, displayTextLimit),
-      linkDomain: domain,
-      index: i
-    })
+    rows.push(prepareEntryRow(normalized, i))
   }
 
   return rows
@@ -631,7 +641,15 @@ function rowMatches(row, needle, filter) {
   return true
 }
 
-function displayRows(preparedRows, query, limit, typeFilter) {
+function hiddenByPins(row, hiddenKeys) {
+  if (!hiddenKeys || !row.matchKeys) return false
+  for (var i = 0; i < row.matchKeys.length; i++) {
+    if (hiddenKeys[row.matchKeys[i]] === true) return true
+  }
+  return false
+}
+
+function displayRows(preparedRows, query, limit, typeFilter, hiddenKeys) {
   var values = Array.isArray(preparedRows) ? preparedRows : []
   var needle = String(query || "").trim().toLowerCase()
   var filter = normalizedTypeFilter(typeFilter)
@@ -643,7 +661,7 @@ function displayRows(preparedRows, query, limit, typeFilter) {
   var rows = []
   for (var i = 0; i < values.length; i++) {
     var row = values[i]
-    if (!rowMatches(row, needle, filter)) continue
+    if (hiddenByPins(row, hiddenKeys) || !rowMatches(row, needle, filter)) continue
     rows.push(row)
     if (rows.length >= max) break
   }
@@ -651,15 +669,39 @@ function displayRows(preparedRows, query, limit, typeFilter) {
 }
 
 // Full match count for the same query and filter, independent of the display limit.
-function matchCount(preparedRows, query, typeFilter) {
+function matchCount(preparedRows, query, typeFilter, hiddenKeys) {
   var values = Array.isArray(preparedRows) ? preparedRows : []
   var needle = String(query || "").trim().toLowerCase()
   var filter = normalizedTypeFilter(typeFilter)
   var count = 0
   for (var i = 0; i < values.length; i++) {
-    if (rowMatches(values[i], needle, filter)) count++
+    if (!hiddenByPins(values[i], hiddenKeys) && rowMatches(values[i], needle, filter)) count++
   }
   return count
+}
+
+// Matching pins first (never capped; at most maxPins), then history rows that no
+// pin duplicates. The display limit applies to history; counts are complete.
+function displaySections(preparedPins, preparedHistory, query, limit, typeFilter, hiddenKeys) {
+  var pins = Array.isArray(preparedPins) ? preparedPins : []
+  var needle = String(query || "").trim().toLowerCase()
+  var filter = normalizedTypeFilter(typeFilter)
+  var pinned = []
+  for (var i = 0; i < pins.length; i++) {
+    if (rowMatches(pins[i], needle, filter)) pinned.push(pins[i])
+  }
+  var recent = displayRows(preparedHistory, query, limit, typeFilter, hiddenKeys)
+  var recentCount = matchCount(preparedHistory, query, typeFilter, hiddenKeys)
+  return {
+    pinned: pinned,
+    recent: recent,
+    recentCount: recentCount,
+    total: pinned.length + recentCount
+  }
+}
+
+function sectionCaption(section, count) {
+  return (section === "pinned" ? "PINNED" : "RECENT") + " · " + Math.max(0, Math.floor(Number(count) || 0))
 }
 
 function entryCountLabel(shown, total) {
@@ -671,10 +713,312 @@ function entryCountLabel(shown, total) {
 
 var entryTypeLabels = { text: "TEXT", oversized: "TEXT", link: "LINK", color: "COLOR", image: "IMAGE", file: "FILE" }
 
-function previewCaption(entryType, position, total) {
+// Pinned rows count within the pins (`TEXT · PINNED 1 OF 3`); history rows within Recent.
+function previewCaption(entryType, position, total, pinned) {
   var label = Object.prototype.hasOwnProperty.call(entryTypeLabels, entryType) ? entryTypeLabels[entryType] : "TEXT"
-  return label + " · " + Math.max(0, Math.floor(Number(position) || 0))
+  return label + " · " + (pinned ? "PINNED " : "") + Math.max(0, Math.floor(Number(position) || 0))
     + " OF " + Math.max(0, Math.floor(Number(total) || 0))
+}
+
+// Pinned entries live in Clipboard Plus's own file, never in stock history.
+var maxPins = 50
+var maxPinNameLength = 120
+var maxPinnedAtLength = 64
+var pinsFileVersion = 1
+var maxPinsFileBytes = maxHistoryFileBytes
+
+// Single-line display names: line breaks and tabs become spaces, every other
+// control character is removed, and the result is trimmed to 120 code units.
+function normalizePinName(value) {
+  if (typeof value !== "string") return ""
+  var text = value
+    .replace(/\r\n|[\t\n\v\f\r\u0085\u2028\u2029]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .trim()
+  if (text.length > maxPinNameLength) {
+    text = text.slice(0, maxPinNameLength)
+    var last = text.charCodeAt(text.length - 1)
+    if (last >= 0xd800 && last <= 0xdbff) text = text.slice(0, -1)
+    text = text.trim()
+  }
+  return text
+}
+
+// A copied file: every non-empty line is a file:// URI, and there is exactly one.
+// Prose that merely contains a file:// line is ordinary text.
+function singleFilePath(entry) {
+  if (!entry || entry.type !== "text" || entry.oversized) return ""
+  var lines = String(entry.text || "").split(/\r?\n/)
+  var path = ""
+  for (var i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue
+    var decoded = decodeFileUri(lines[i])
+    if (!decoded || path) return ""
+    path = decoded
+  }
+  return path
+}
+
+// Stock capture and pinned copies both name images by the SHA-256 of their bytes.
+function imageContentHash(path) {
+  var match = /\/([0-9a-f]{64})\.[a-z]+$/.exec(String(path || ""))
+  return match ? match[1] : ""
+}
+
+// Every identity under which an entry can match a pin: its stock entry key; for an
+// image also its content hash; for a single copied file also that file's path.
+function entryMatchKeys(entry) {
+  var key = entryKey(entry)
+  if (!key || (entry.type === "text" && entry.oversized)) return []
+  var keys = [key]
+  if (entry.type === "image") {
+    var hash = imageContentHash(entry.path)
+    if (hash) keys.push("image-sha256:" + hash)
+  } else {
+    var path = singleFilePath(entry)
+    if (path) keys.push("file:" + path)
+  }
+  return keys
+}
+
+// A pinned image points at Clipboard Plus's own copy; sourcePath keeps the stock
+// location it was copied from, so that history entry is recognized even when its
+// name is not a content hash.
+function pinMatchKeys(pin) {
+  if (!pin || !pin.entry) return []
+  var keys = entryMatchKeys(pin.entry)
+  if (pin.sourcePath && pin.entry.type === "image") keys.push("image:" + pin.sourcePath)
+  return keys
+}
+
+function pinnedKeySet(pins) {
+  var values = Array.isArray(pins) ? pins : []
+  var keys = Object.create(null)
+  for (var i = 0; i < values.length; i++) {
+    var pinKeys = pinMatchKeys(values[i])
+    for (var j = 0; j < pinKeys.length; j++) keys[pinKeys[j]] = true
+  }
+  return keys
+}
+
+function keysIntersect(left, right) {
+  for (var i = 0; i < left.length; i++) {
+    if (right.indexOf(left[i]) >= 0) return true
+  }
+  return false
+}
+
+function pinKey(pin) {
+  return pin && pin.entry ? entryKey(pin.entry) : ""
+}
+
+function findPinIndex(pins, entry) {
+  var values = Array.isArray(pins) ? pins : []
+  var normalized = normalizeEntry(entry)
+  if (!normalized) return -1
+  var keys = entryMatchKeys(normalized)
+  for (var i = 0; i < values.length; i++) {
+    if (keysIntersect(keys, pinMatchKeys(values[i]))) return i
+  }
+  return -1
+}
+
+function findPinByKey(pins, key) {
+  var values = Array.isArray(pins) ? pins : []
+  if (!key) return -1
+  for (var i = 0; i < values.length; i++) {
+    if (pinKey(values[i]) === key) return i
+  }
+  return -1
+}
+
+function validPinPath(path) {
+  return typeof path === "string" && path.length > 0 && path.length <= maxImagePathLength
+    && path.charAt(0) === "/" && !/[\u0000\r\n]/.test(path)
+}
+
+function pinsResult(status, pins) {
+  return { status: status, pins: pins || [] }
+}
+
+function checkedPin(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return { status: "invalid", pin: null, textLength: 0 }
+  var checked = checkedEntry(value.entry, false, false)
+  if (checked.status !== "ok") return { status: checked.status, pin: null, textLength: 0 }
+
+  var pin = { entry: checked.entry, name: "", pinnedAt: "" }
+  if (value.name !== undefined && value.name !== null) {
+    if (typeof value.name !== "string") return { status: "invalid", pin: null, textLength: 0 }
+    pin.name = normalizePinName(value.name)
+  }
+  if (typeof value.pinnedAt !== "string" || !value.pinnedAt
+      || value.pinnedAt.length > maxPinnedAtLength || /[\u0000-\u001f\u007f]/.test(value.pinnedAt))
+    return { status: "invalid", pin: null, textLength: 0 }
+  pin.pinnedAt = value.pinnedAt
+  if (value.sourcePath !== undefined && value.sourcePath !== null) {
+    if (!validPinPath(value.sourcePath) || checked.entry.type !== "image")
+      return { status: "invalid", pin: null, textLength: 0 }
+    pin.sourcePath = value.sourcePath
+  }
+  return { status: "ok", pin: pin, textLength: checked.textLength }
+}
+
+// Same entry validation and limits as history, plus the pin count, required
+// fields, and unique identities. Nothing is dropped or repaired silently.
+function validatePins(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || value.version !== pinsFileVersion || !Array.isArray(value.pins))
+    return pinsResult("invalid")
+  if (value.pins.length > maxPins) return pinsResult("oversized")
+
+  var pins = []
+  var seen = Object.create(null)
+  var aggregateTextLength = 0
+  for (var i = 0; i < value.pins.length; i++) {
+    var result = checkedPin(value.pins[i])
+    if (result.status !== "ok") return pinsResult(result.status)
+    if (result.textLength > maxAggregateTextLength - aggregateTextLength) return pinsResult("oversized")
+    aggregateTextLength += result.textLength
+    var keys = pinMatchKeys(result.pin)
+    for (var j = 0; j < keys.length; j++) {
+      if (seen[keys[j]] === true) return pinsResult("invalid")
+    }
+    for (j = 0; j < keys.length; j++) seen[keys[j]] = true
+    pins.push(result.pin)
+  }
+  return pinsResult("ok", pins)
+}
+
+function parsePins(raw) {
+  // The caller handles a missing file (no pins). An existing file must hold a
+  // complete pins document; an empty or blank one is refused, never replaced.
+  var source = String(raw === undefined || raw === null ? "" : raw)
+  if (utf8ByteLength(source) > maxPinsFileBytes) return pinsResult("oversized")
+  try {
+    return validatePins(JSON.parse(source))
+  } catch (e) {
+    return pinsResult("invalid")
+  }
+}
+
+function storedEntry(entry) {
+  if (entry.type === "text") return { type: "text", text: entry.text }
+  var image = { type: "image", path: entry.path, mime: entry.mime }
+  if (entry.capturedAt !== undefined) image.capturedAt = entry.capturedAt
+  return image
+}
+
+function serializePins(pins) {
+  var validated = validatePins({ version: pinsFileVersion, pins: pins })
+  if (validated.status !== "ok") return { status: validated.status, text: "", pins: [] }
+  var stored = []
+  for (var i = 0; i < validated.pins.length; i++) {
+    var pin = validated.pins[i]
+    var value = { entry: storedEntry(pin.entry) }
+    if (pin.name) value.name = pin.name
+    value.pinnedAt = pin.pinnedAt
+    if (pin.sourcePath) value.sourcePath = pin.sourcePath
+    stored.push(value)
+  }
+  var text = JSON.stringify({ version: pinsFileVersion, pins: stored }, null, 2) + "\n"
+  if (utf8ByteLength(text) > maxPinsFileBytes) return { status: "oversized", text: "", pins: [] }
+  return { status: "ok", text: text, pins: validated.pins }
+}
+
+// Newest first. Oversized placeholders cannot be pinned: their payload is not retained.
+function addPin(pins, entry, options) {
+  var current = validatePins({ version: pinsFileVersion, pins: Array.isArray(pins) ? pins : [] })
+  if (current.status !== "ok") return current
+  var settings = options || {}
+  var added = checkedPin({
+    entry: entry,
+    name: settings.name,
+    pinnedAt: settings.pinnedAt,
+    sourcePath: settings.sourcePath
+  })
+  if (added.status !== "ok") return pinsResult(added.status, current.pins)
+  var keys = pinMatchKeys(added.pin)
+  for (var i = 0; i < current.pins.length; i++) {
+    if (keysIntersect(keys, pinMatchKeys(current.pins[i]))) return pinsResult("duplicate", current.pins)
+  }
+  if (current.pins.length >= maxPins) return pinsResult("full", current.pins)
+  var next = validatePins({ version: pinsFileVersion, pins: [added.pin].concat(current.pins) })
+  return next.status === "ok" ? next : pinsResult(next.status, current.pins)
+}
+
+function removePinAt(pins, index) {
+  var values = Array.isArray(pins) ? pins : []
+  var target = Number(index)
+  if (isNaN(target) || target < 0 || target >= values.length) return values.slice()
+  var next = values.slice()
+  next.splice(target, 1)
+  return next
+}
+
+// An empty name restores the default title. The payload never changes.
+function renamePin(pins, index, name) {
+  var values = Array.isArray(pins) ? pins : []
+  var target = Number(index)
+  if (isNaN(target) || target < 0 || target >= values.length) return pinsResult("invalid", values.slice())
+  var next = values.slice()
+  var renamed = {}
+  for (var key in values[target]) {
+    if (Object.prototype.hasOwnProperty.call(values[target], key)) renamed[key] = values[target][key]
+  }
+  renamed.name = normalizePinName(name)
+  next[target] = renamed
+  return pinsResult("ok", next)
+}
+
+// The private image copy a pin owns, if any. Copied file URIs stay text and own nothing.
+function pinImagePath(pin) {
+  return pin && pin.entry && pin.entry.type === "image" ? String(pin.entry.path || "") : ""
+}
+
+function pinImageReferenced(pins, path) {
+  var values = Array.isArray(pins) ? pins : []
+  for (var i = 0; i < values.length; i++) {
+    if (path && pinImagePath(values[i]) === path) return true
+  }
+  return false
+}
+
+// Remove every history copy of a pin. Unrecognized records are kept as they are.
+function removePinnedFromHistory(history, pin) {
+  var values = Array.isArray(history) ? history : []
+  var keys = pinMatchKeys(pin)
+  var next = []
+  for (var i = 0; i < values.length; i++) {
+    var entry = normalizeEntry(values[i])
+    if (entry && keysIntersect(entryMatchKeys(entry), keys)) continue
+    next.push(values[i])
+  }
+  return next
+}
+
+function preparePins(pins) {
+  var values = Array.isArray(pins) ? pins : []
+  var rows = []
+  for (var i = 0; i < values.length && i < maxPins; i++) {
+    var pin = values[i]
+    var normalized = normalizeEntry(pin && pin.entry)
+    if (!normalized) continue
+    var row = prepareEntryRow(normalized, -1)
+    row.matchKeys = pinMatchKeys(pin)
+    row.pinned = true
+    row.pinIndex = i
+    row.name = String(pin.name || "")
+    if (row.name) row.searchText = row.name.toLowerCase() + " " + row.searchText
+    rows.push(row)
+  }
+  return rows
+}
+
+function clearHistoryMessage(pinCount) {
+  var count = Math.max(0, Math.floor(Number(pinCount) || 0))
+  if (count === 0) return "Delete entire clipboard history?"
+  return "Delete clipboard history? " + count + (count === 1 ? " pinned entry is kept." : " pinned entries are kept.")
 }
 
 function actionTextMatches(text, term) {
@@ -879,6 +1223,30 @@ if (typeof module !== "undefined") {
     prepareRows: prepareRows,
     displayRows: displayRows,
     matchCount: matchCount,
+    displaySections: displaySections,
+    sectionCaption: sectionCaption,
+    entryKey: entryKey,
+    entryMatchKeys: entryMatchKeys,
+    maxPins: maxPins,
+    maxPinNameLength: maxPinNameLength,
+    maxPinsFileBytes: maxPinsFileBytes,
+    normalizePinName: normalizePinName,
+    pinMatchKeys: pinMatchKeys,
+    pinnedKeySet: pinnedKeySet,
+    pinKey: pinKey,
+    findPinIndex: findPinIndex,
+    findPinByKey: findPinByKey,
+    validatePins: validatePins,
+    parsePins: parsePins,
+    serializePins: serializePins,
+    addPin: addPin,
+    removePinAt: removePinAt,
+    renamePin: renamePin,
+    pinImagePath: pinImagePath,
+    pinImageReferenced: pinImageReferenced,
+    removePinnedFromHistory: removePinnedFromHistory,
+    preparePins: preparePins,
+    clearHistoryMessage: clearHistoryMessage,
     entryCountLabel: entryCountLabel,
     previewCaption: previewCaption,
     entryText: entryText,

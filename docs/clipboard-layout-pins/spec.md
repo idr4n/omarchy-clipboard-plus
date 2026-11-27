@@ -1,6 +1,7 @@
 # Framed layout and pinned entries
 
-Status: slice 1 (layout) committed 2026-11-26, review fixes committed 2026-11-27.
+Status: slice 1 (layout) committed 2026-11-26, review fixes committed 2026-11-27;
+slice 2 (pins, renaming) committed 2026-11-27.
 Last updated: 2026-11-27
 Branch: `feat/layout-and-pins`
 
@@ -13,7 +14,7 @@ Two separately committed slices:
    inline filter pills, a count header, circular row avatars, row ordinals, and a
    framed preview card. Inner corner radii follow the window's corners.
 2. **Pinned entries.** Pins that survive the stock 500-entry limit and *Clear
-   history*, shown as a section at the top of the list.
+   history*, shown as a section at the top of the list, with custom names.
 
 Everything in [the discovery spec](../clipboard-discovery/spec.md) under
 "Isolation and compatibility" still applies: stock history/capture ownership,
@@ -78,6 +79,13 @@ are always full circles.
   copied into `~/.local/state/omarchy/clipboard-plus-pins/` (content-hash name) so
   stock image cleanup cannot break them. Same validation and size limits as
   history; cap at 50 pins; write atomically.
+  Pins jobs (write, pin image, unpin image) run as the leader of their own
+  process group and carry a random per-job token in their environment. On a
+  timeout the overlay runs `stop-group PID TOKEN`, which signals the group (TERM,
+  then KILL after 2 seconds) only while a member carries that token, and returns
+  once none does; then it re-reads the pins file before any cleanup, and releases
+  an image copy only if that re-read succeeds and no pin references it. A write
+  sweeps this user's stale (over a minute old) staging files.
 - **Display.** In every filter and search, matching pins come first under a
   `PINNED · n` caption, then `RECENT · n`. History rows whose entry key matches a
   pin are hidden from Recent (pasting a pin re-adds it to stock history). Newest
@@ -91,6 +99,15 @@ are always full circles.
   unpins (and removes the history copy, if any). *Clear history* keeps pins and
   says so in its confirmation. Paste/copy/open/edit act on the pin's stored
   payload.
+- **Custom names.** A pin can carry a `name` (trimmed, single line, control
+  characters removed, at most 120 characters). The name replaces the row title;
+  the subtitle keeps the type details, and search matches the name as well as the
+  content. Renaming never changes the payload. `F2` or *Rename pin…* (Actions,
+  showing `F2`) turns the selected pinned row's title into an inline text field
+  prefilled and fully selected: `Enter` saves, `Escape` cancels, and an empty name
+  restores the default title. While renaming, keys go to the field, not the
+  search. For unpinned entries the Actions menu also offers *Pin with name…*,
+  which pins and opens the rename field at once.
 - **Later, not in this slice.** Reordering pins; `Alt+1–9` quick paste.
 
 ## Verification

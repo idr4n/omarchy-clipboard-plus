@@ -154,6 +154,392 @@ printf -v long_path '/%4096s' ''
 expect_failure 1 bash "$worker" check "$long_path"
 expect_original
 
+# Pinned images: content-named private copies in a fixed directory under HOME.
+pin_home=$scratch/pin-home
+pin_directory=$pin_home/.local/state/omarchy/clipboard-plus-pins
+mkdir -p -- "$pin_home"
+pin_digest=$(sha256sum -- "$source")
+pin_digest=${pin_digest%% *}
+pinned=$pin_directory/$pin_digest.png
+
+expect_pinned() {
+  local expected=$1
+  shift
+  HOME=$pin_home "$@" > "$scratch/stdout" 2> "$scratch/stderr" || fail "Expected pinned image: $*"
+  printf '%s\nok\n' "$expected" | cmp -- - "$scratch/stdout" || fail 'Pinning did not print exactly the pinned path and ok.'
+  [[ ! -s $scratch/stderr ]] || fail 'Unexpected pinning diagnostic.'
+}
+
+expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+cmp -- "$source" "$pinned" || fail 'Pinned image differs from the source bytes.'
+[[ ! $source -ef $pinned ]] || fail 'Pinned image is a hard link to the original.'
+[[ $(stat -c '%a' -- "$pinned") == 600 ]] || fail 'Pinned image is not private.'
+[[ $(stat -c '%a' -- "$pin_directory") == 700 ]] || fail 'Pinned-image directory is not private.'
+expect_only_child "$pin_directory" "$pinned"
+expect_original
+# Pinning identical bytes again reuses the same file.
+expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+expect_only_child "$pin_directory" "$pinned"
+# An existing directory is made private again.
+chmod 755 -- "$pin_directory"
+expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+[[ $(stat -c '%a' -- "$pin_directory") == 700 ]] || fail 'Pinned-image directory permissions were not restored.'
+
+# A different file, symlink, or directory under the content name is never replaced.
+printf 'second image\n' > "$scratch/second.webp"
+second_digest=$(sha256sum -- "$scratch/second.webp")
+second_pinned=$pin_directory/${second_digest%% *}.webp
+for kind in regular symlink directory; do
+  case $kind in
+    regular) printf 'different bytes\n' > "$second_pinned" ;;
+    symlink) ln -s -- "$scratch/protected" "$second_pinned" ;;
+    directory) mkdir -- "$second_pinned" ;;
+  esac
+  expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch/second.webp" webp
+  case $kind in
+    regular) [[ $(< "$second_pinned") == 'different bytes' ]] ;;
+    symlink) [[ -L $second_pinned && $second_pinned -ef $scratch/protected ]] ;;
+    directory) [[ -d $second_pinned && ! -L $second_pinned ]] ;;
+  esac || fail "An existing $kind pinned name was changed."
+  pin_children=("$pin_directory"/*)
+  (( ${#pin_children[@]} == 2 )) || fail 'A refused pin left a staging file.'
+  rm -rf -- "$second_pinned"
+done
+cmp -- "$scratch/protected-expected" "$scratch/protected" || fail 'A pinned-name symlink target was modified.'
+expect_pinned "$second_pinned" bash "$worker" pin-image "$scratch/second.webp" webp
+# Identical bytes are reused only from this user's private, singly linked copy.
+chmod 644 -- "$second_pinned"
+expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch/second.webp" webp
+[[ $(stat -c '%a' -- "$second_pinned") == 644 ]] || fail 'A refused reuse changed the existing file.'
+chmod 600 -- "$second_pinned"
+ln -- "$second_pinned" "$scratch/second-hard-link"
+expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch/second.webp" webp
+rm -f -- "$scratch/second-hard-link"
+expect_pinned "$second_pinned" bash "$worker" pin-image "$scratch/second.webp" webp
+# The helper itself refuses a fifo or other non-regular source without blocking.
+mkfifo -- "$scratch/fifo.png"
+expect_failure 1 timeout 10 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" pin "$pin_directory" "$scratch/fifo.png" png
+expect_failure 1 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" pin "$pin_directory" "$scratch" png
+expect_failure 1 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" pin "$pin_directory" "$source" exe
+expect_failure 1 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" unpin "$pin_directory" "$source"
+expect_failure 1 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" pin relative "$source" png
+pin_children=("$pin_directory"/*)
+(( ${#pin_children[@]} == 2 )) || fail 'A refused helper call changed the pinned-image directory.'
+
+expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$source" 'png/../../outside'
+expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image relative.png png
+expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch" png
+expect_failure 1 env HOME=relative bash "$worker" pin-image "$source" png
+mkdir -p -- "$scratch/link-home/.local/state/omarchy" "$scratch/elsewhere"
+ln -s -- "$scratch/elsewhere" "$scratch/link-home/.local/state/omarchy/clipboard-plus-pins"
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" pin-image "$source" png
+elsewhere_children=("$scratch/elsewhere"/*)
+(( ${#elsewhere_children[@]} == 0 )) || fail 'Pinning followed a symlinked pinned-image directory.'
+
+# Unpinning removes only content-named regular files directly inside that directory.
+for outside in "$source" "$pin_directory/../clipboard-plus-pins/$pin_digest.png" "$pin_directory/./$pin_digest.png" \
+    "$pin_directory/notes.png" "$pin_directory/$pin_digest.exe" "$pin_directory" "$pin_directory/" relative.png; do
+  expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$outside"
+done
+expect_original
+[[ -f $pinned ]] || fail 'A refused unpin removed the pinned image.'
+expect_failure 1 env HOME="$scratch/elsewhere-home" bash "$worker" unpin-image "$pinned"
+[[ -f $pinned ]] || fail 'Unpinning trusted another HOME.'
+HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned"
+[[ ! -e $pinned ]] || fail 'Unpinning did not remove the pinned image.'
+HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned"
+ln -s -- "$scratch/protected" "$pinned"
+expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned"
+[[ -L $pinned ]] || fail 'Unpinning removed a symlink.'
+rm -f -- "$pinned"
+mkdir -- "$pinned"
+expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned"
+[[ -d $pinned ]] || fail 'Unpinning removed a directory.'
+rmdir -- "$pinned"
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" unpin-image \
+  "$scratch/link-home/.local/state/omarchy/clipboard-plus-pins/$pin_digest.png"
+
+# The pins file: bounded reads, and complete, private, atomic replacement.
+pins_file=$pin_home/.local/state/omarchy/clipboard-plus-pins.json
+# A missing file (no pins yet, writable) is status 3 with no output; an existing
+# empty file is read as it is, so the caller can refuse it instead of replacing it.
+read_status=0
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || read_status=$?
+(( read_status == 3 )) && [[ ! -s $scratch/stdout && ! -s $scratch/stderr ]] || fail 'A missing pins file must report status 3 and nothing else.'
+mkdir -p -- "${pins_file%/*}"
+: > "$pins_file"
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || fail 'Reading an empty pins file failed.'
+[[ ! -s $scratch/stdout && ! -s $scratch/stderr ]] || fail 'An empty pins file must read as empty output.'
+rm -f -- "$pins_file"
+printf '{"version":1,"pins":[{"entry":{"type":"text","text":"first"},"pinnedAt":"t"}]}\n' > "$scratch/pins-first.json"
+HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
+cmp -- "$scratch/pins-first.json" "$pins_file" || fail 'Written pins differ from the input.'
+[[ $(stat -c '%a' -- "$pins_file") == 600 ]] || fail 'The pins file is not private.'
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || fail 'Reading pins failed.'
+cmp -- "$scratch/pins-first.json" "$scratch/stdout" || fail 'Read pins differ from the file.'
+[[ ! -s $scratch/stderr ]] || fail 'Unexpected pins read diagnostic.'
+pin_state_children() {
+  local children=("$pin_home/.local/state/omarchy"/.clipboard-plus-pins.json.*)
+  (( ${#children[@]} == 0 )) || fail 'A pins write left a staging file.'
+}
+pin_state_children
+head -c 4194304 /dev/zero | tr '\0' ' ' > "$scratch/pins-limit.json"
+printf '{"version":1,"pins":[]}' | dd of="$scratch/pins-limit.json" conv=notrunc status=none
+HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-limit.json"
+cmp -- "$scratch/pins-limit.json" "$pins_file" || fail 'A pins file at the size limit was not written.'
+HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
+# Truncated, invalid, empty, and oversized input never replaces the file.
+printf '{"version":1,"pins":[{"entry":"cut' > "$scratch/pins-truncated.json"
+printf '[]' > "$scratch/pins-array.json"
+printf '{"version":2,"pins":[]}' > "$scratch/pins-version.json"
+: > "$scratch/pins-empty.json"
+{ cat -- "$scratch/pins-limit.json"; printf ' '; } > "$scratch/pins-oversized.json"
+for input in truncated array version empty oversized; do
+  expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins < "$scratch/pins-$input.json"
+  cmp -- "$scratch/pins-first.json" "$pins_file" || fail "A $input pins write replaced the file."
+  pin_state_children
+done
+HOME=$pin_home bash "$worker" read-pins < /dev/null > "$scratch/stdout" || fail 'Reading pins failed.'
+cp -- "$scratch/pins-oversized.json" "$pins_file"
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" || fail 'Reading oversized pins failed.'
+[[ $(stat -c '%s' -- "$scratch/stdout") == 4194305 ]] || fail 'Pins reads are not bounded to the limit plus one byte.'
+rm -f -- "$pins_file"
+mkdir -- "$pins_file"
+expect_failure 1 env HOME="$pin_home" bash "$worker" read-pins
+expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins < "$scratch/pins-first.json"
+[[ -d $pins_file ]] || fail 'A pins write replaced a directory.'
+pin_state_children
+expect_failure 1 env HOME=relative bash "$worker" write-pins < "$scratch/pins-first.json"
+expect_failure 1 env HOME="$pin_home" bash "$worker" read-pins extra
+
+# A pins job runs as its own process-group leader, and stop-group (the overlay's
+# watchdog) ends the whole group, but only while a member carries the job's token.
+# Stopped mid-write, the worker's EXIT trap removes its staging file and no child
+# survives.
+group_members() {
+  ps -eo pgid= | awk -v group="$1" '$1 == group' | wc -l
+}
+# A stopped leader can linger briefly as a zombie until its parent reaps it.
+expect_group_gone() {
+  local attempt
+  for attempt in {1..20}; do
+    (( $(group_members "$1") == 0 )) && return 0
+    sleep 0.1
+  done
+  fail "$2"
+}
+token=0123456789abcdef0123456789abcdef
+other_token=fedcba9876543210fedcba9876543210
+stop_state=$scratch/stop-home/.local/state/omarchy
+mkdir -p -- "$stop_state"
+mkfifo -- "$scratch/pins-fifo"
+env HOME="$scratch/stop-home" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins \
+  < "$scratch/pins-fifo" > /dev/null 2>&1 &
+writer=$!
+exec {pins_feed}> "$scratch/pins-fifo"
+printf '{"version": 1, ' >&"$pins_feed"
+staging=()
+for attempt in {1..50}; do
+  staging=("$stop_state"/.clipboard-plus-pins.json.*)
+  (( ${#staging[@]} == 1 )) && [[ $(ps -o pgid= -p "$writer" | tr -d ' ') == "$writer" ]] && break
+  sleep 0.1
+done
+(( ${#staging[@]} == 1 )) || fail 'The pins write did not stage its file.'
+[[ $(ps -o pgid= -p "$writer" | tr -d ' ') == "$writer" ]] || fail 'A pins job does not lead its own process group.'
+members=$(group_members "$writer")
+(( members >= 2 )) || fail 'The pins job has no child in its group.'
+# A wrong token touches nothing.
+bash "$worker" stop-group "$writer" "$other_token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a wrong token.'
+(( $(group_members "$writer") == members )) && kill -0 "$writer" 2> /dev/null || fail 'stop-group signalled a group without its token.'
+staging=("$stop_state"/.clipboard-plus-pins.json.*)
+(( ${#staging[@]} == 1 )) || fail 'A wrong-token stop-group disturbed the pins write.'
+bash "$worker" stop-group "$writer" "$token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a TERM-able job.'
+[[ ! -s $scratch/stderr ]] || fail 'stop-group wrote to stderr on a TERM-able job.'
+status=0
+wait "$writer" || status=$?
+exec {pins_feed}>&-
+(( status != 0 )) || fail 'A stopped pins write reported success.'
+expect_group_gone "$writer" 'A child of the stopped pins write survived.'
+staging=("$stop_state"/.clipboard-plus-pins.json.*)
+(( ${#staging[@]} == 0 )) || fail 'A stopped pins write left its staging file.'
+[[ ! -e $stop_state/clipboard-plus-pins.json ]] || fail 'A stopped pins write replaced the pins file.'
+
+# A child that ignores TERM is killed with the whole group after the grace period;
+# the staging file it strands is swept by the next write once it is stale.
+mkdir -- "$scratch/stubborn-bin"
+cat > "$scratch/stubborn-bin/jq" <<'STUBBORN'
+#!/usr/bin/env bash
+trap '' TERM
+sleep 30
+STUBBORN
+chmod 700 -- "$scratch/stubborn-bin/jq"
+# Started outside this script's job table, so the expected SIGKILL is not announced;
+# stop-group itself waits until the whole group is gone.
+writer=$(env HOME="$scratch/stop-home" PATH="$scratch/stubborn-bin:$PATH" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins \
+  < "$scratch/pins-first.json" > /dev/null 2>&1 & printf '%s' "$!")
+for attempt in {1..50}; do
+  pgrep -g "$writer" -x sleep > /dev/null && break
+  sleep 0.1
+done
+pgrep -g "$writer" -x sleep > /dev/null || fail 'The stubborn pins write did not start.'
+bash "$worker" stop-group "$writer" "$token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a stubborn job.'
+[[ ! -s $scratch/stderr ]] || fail 'stop-group wrote to stderr on a stubborn job.'
+expect_group_gone "$writer" 'A TERM-ignoring child survived stop-group.'
+staging=("$stop_state"/.clipboard-plus-pins.json.*)
+(( ${#staging[@]} == 1 )) || fail 'A killed pins write unexpectedly left no staging file to sweep.'
+fresh_staging=$stop_state/.clipboard-plus-pins.json.FRESHFRESH
+: > "$fresh_staging"
+touch -d '-5 minutes' -- "${staging[0]}"
+env HOME="$scratch/stop-home" bash "$worker" write-pins < "$scratch/pins-first.json" > "$scratch/stdout" 2> "$scratch/stderr" \
+  || fail 'A pins write after a killed one failed.'
+[[ ! -e ${staging[0]} ]] || fail 'A stale staging file was not swept.'
+[[ -e $fresh_staging ]] || fail 'A fresh staging file (a concurrent writer) was swept.'
+cmp -- "$scratch/pins-first.json" "$stop_state/clipboard-plus-pins.json" || fail 'The pins write after a sweep is wrong.'
+
+# A reused process group number: an unrelated group with the same number and no
+# token, another token, or the token only inside another variable's value (after
+# a newline) is never signalled.
+smuggled=$'x\nCLIPBOARD_PLUS_JOB_TOKEN='"$token"$'\ny'
+for foreign_env in '' "CLIPBOARD_PLUS_JOB_TOKEN=$other_token" "CLIPBOARD_PLUS_FOREIGN=$smuggled"; do
+  foreign=$(env ${foreign_env:+"$foreign_env"} setsid sleep 30 \
+    < /dev/null > /dev/null 2>&1 & printf '%s' "$!")
+  for attempt in {1..50}; do
+    [[ $(ps -o pgid= -p "$foreign" | tr -d ' ') == "$foreign" ]] && break
+    sleep 0.1
+  done
+  [[ $(ps -o pgid= -p "$foreign" | tr -d ' ') == "$foreign" ]] || fail 'The foreign group did not start.'
+  bash "$worker" stop-group "$foreign" "$token" > /dev/null 2> "$scratch/stderr" \
+    || fail 'stop-group failed on a foreign group.'
+  [[ ! -s $scratch/stderr ]] || fail 'stop-group wrote to stderr on a foreign group.'
+  sleep 0.3
+  kill -0 "$foreign" 2> /dev/null || fail 'stop-group signalled a group that does not carry the token.'
+  kill -s KILL -- "-$foreign"
+done
+
+expect_failure 1 bash "$worker" stop-group 1 "$token"
+expect_failure 1 bash "$worker" stop-group abc "$token"
+expect_failure 1 bash "$worker" stop-group 4242 not-a-token
+expect_failure 1 bash "$worker" stop-group 4242 "${token}0"
+expect_failure 1 bash "$worker" stop-group "$(ps -o pgid= -p $$ | tr -d ' ')" "$token"
+expect_failure 1 bash "$worker" stop-group 4242
+expect_failure 1 bash "$worker" stop-group
+
+# Pinned text payloads travel on stdin only. Recording boundaries replace the
+# clipboard, key injection, browser, and editor; their arguments must be fixed.
+mkdir -- "$scratch/payload-bin" "$scratch/payload"
+for tool in wl-copy wtype omarchy-launch-browser omarchy-launch-editor uwsm-app; do
+  cat > "$scratch/payload-bin/$tool" <<RECORDER
+#!/usr/bin/env bash
+if [[ \${CLIPBOARD_TEST_FAIL:-} == $tool ]]; then exit 1; fi
+printf '%s\n' "\$#" "\$@" > "\$CLIPBOARD_TEST_PAYLOAD/$tool.args"
+if [[ $tool == wl-copy ]]; then cat > "\$CLIPBOARD_TEST_PAYLOAD/wl-copy.stdin"; fi
+if [[ $tool == omarchy-launch-editor ]]; then cp -- "\$1" "\$CLIPBOARD_TEST_PAYLOAD/editor.text"; fi
+RECORDER
+  chmod 700 -- "$scratch/payload-bin/$tool"
+done
+payload_env=(env -u XDG_STATE_HOME PATH="$scratch/payload-bin:$PATH" CLIPBOARD_TEST_PAYLOAD="$scratch/payload" HOME="$pin_home")
+printf -- '--copy-only\n$(touch %s)\nsecret token \0042\n' "$scratch/injected" > "$scratch/payload-text"
+
+expect_success "${payload_env[@]}" bash "$worker" paste-text copy < "$scratch/payload-text"
+cmp -- "$scratch/payload-text" "$scratch/payload/wl-copy.stdin" || fail 'Copied pinned text differs from the payload.'
+[[ $(< "$scratch/payload/wl-copy.args") == 0 ]] || fail 'wl-copy received arguments.'
+[[ ! -e $scratch/payload/wtype.args ]] || fail 'Copy-only injected a paste key.'
+expect_success "${payload_env[@]}" bash "$worker" paste-text paste < "$scratch/payload-text"
+cmp -- "$scratch/payload-text" "$scratch/payload/wl-copy.stdin" || fail 'Pasted pinned text differs from the payload.'
+printf '%s\n' 6 -M shift -k Insert -m shift | cmp -- - "$scratch/payload/wtype.args" || fail 'Paste did not inject Shift+Insert like the stock helper.'
+[[ ! -e $scratch/injected ]] || fail 'Pinned text was evaluated.'
+expect_failure 1 "${payload_env[@]}" bash "$worker" paste-text type < "$scratch/payload-text"
+expect_failure 1 "${payload_env[@]}" bash "$worker" paste-text < "$scratch/payload-text"
+expect_failure 1 "${payload_env[@]}" CLIPBOARD_TEST_FAIL=wl-copy bash "$worker" paste-text paste < "$scratch/payload-text"
+mkdir -- "$scratch/no-editor"
+expect_failure 127 env PATH="$scratch/no-editor" CLIPBOARD_TEST_PAYLOAD="$scratch/payload" "$BASH" "$worker" paste-text copy < "$scratch/payload-text"
+
+wait_for_record() {
+  local record=$1 attempt
+  for attempt in {1..50}; do
+    [[ -s $record ]] && return 0
+    sleep 0.1
+  done
+  fail "No record at $record."
+}
+printf 'Read https://example.com/docs?q=1 later\n' | expect_success "${payload_env[@]}" bash "$worker" open-text
+wait_for_record "$scratch/payload/omarchy-launch-browser.args"
+printf '%s\n' 1 'https://example.com/docs?q=1' | cmp -- - "$scratch/payload/omarchy-launch-browser.args" \
+  || fail 'Opening a pinned link did not launch exactly its URL.'
+printf '  example.org/path  ' | expect_success "${payload_env[@]}" bash "$worker" open-text
+for attempt in {1..50}; do
+  [[ $(sed -n 2p "$scratch/payload/omarchy-launch-browser.args") == https://example.org/path ]] && break
+  sleep 0.1
+done
+[[ $(sed -n 2p "$scratch/payload/omarchy-launch-browser.args") == https://example.org/path ]] || fail 'A bare domain did not open as https.'
+expect_success "${payload_env[@]}" bash "$worker" open-text < "$scratch/payload-text"
+wait_for_record "$scratch/payload/editor.text"
+cmp -- "$scratch/payload-text" "$scratch/payload/editor.text" || fail 'Opened pinned text differs from the payload.'
+opened_file=$(sed -n 2p "$scratch/payload/omarchy-launch-editor.args")
+open_directory=$pin_home/.local/state/omarchy/clipboard-open
+[[ $opened_file == "$open_directory/clipboard."*.txt && $(stat -c '%a' -- "$opened_file") == 600 ]] \
+  || fail 'Opened pinned text was not a private file in the clipboard-open directory.'
+[[ $(stat -c '%a' -- "$open_directory") == 700 ]] || fail 'The clipboard-open directory is not private.'
+opened_count() {
+  local files=("$open_directory"/*)
+  printf '%s' "${#files[@]}"
+}
+opened_before=$(opened_count)
+
+# Missing or failing launchers are reported, and no text file is left behind.
+mkdir -- "$scratch/minimal-bin"
+for tool in head wc grep setsid mktemp mkdir chmod rm rmdir; do
+  ln -s -- "$(command -v "$tool")" "$scratch/minimal-bin/$tool"
+done
+printf 'https://example.com/' > "$scratch/open-link"
+expect_failure 127 env -u XDG_STATE_HOME HOME="$pin_home" PATH="$scratch/minimal-bin" "$BASH" "$worker" open-text < "$scratch/open-link"
+expect_failure 1 "${payload_env[@]}" CLIPBOARD_TEST_FAIL=omarchy-launch-browser bash "$worker" open-text < "$scratch/open-link"
+expect_failure 127 env -u XDG_STATE_HOME HOME="$pin_home" PATH="$scratch/minimal-bin" "$BASH" "$worker" open-text < "$scratch/payload-text"
+[[ $(opened_count) == "$opened_before" ]] || fail 'A missing editor left a text file.'
+expect_failure 1 "${payload_env[@]}" CLIPBOARD_TEST_FAIL=omarchy-launch-editor bash "$worker" open-text < "$scratch/payload-text"
+[[ $(opened_count) == "$opened_before" ]] || fail 'A failing editor left a text file.'
+# The editor launcher hands off to a detached uwsm-app that cannot report its own
+# absence, so a missing uwsm-app is refused before anything is written.
+mkdir -- "$scratch/editor-only-bin"
+ln -s -- "$scratch/payload-bin/omarchy-launch-editor" "$scratch/editor-only-bin/omarchy-launch-editor"
+expect_failure 127 env -u XDG_STATE_HOME HOME="$pin_home" CLIPBOARD_TEST_PAYLOAD="$scratch/payload" \
+  PATH="$scratch/minimal-bin:$scratch/editor-only-bin" "$BASH" "$worker" open-text < "$scratch/payload-text"
+[[ $(opened_count) == "$opened_before" ]] || fail 'A missing uwsm-app left a text file.'
+[[ ! -e $scratch/payload/uwsm-app.args ]] || fail 'The worker started uwsm-app itself.'
+mkdir -- "$scratch/browser-only-bin"
+ln -s -- "$scratch/payload-bin/omarchy-launch-browser" "$scratch/browser-only-bin/omarchy-launch-browser"
+rm -f -- "$scratch/payload/omarchy-launch-browser.args"
+expect_failure 127 env -u XDG_STATE_HOME HOME="$pin_home" CLIPBOARD_TEST_PAYLOAD="$scratch/payload" \
+  PATH="$scratch/minimal-bin:$scratch/browser-only-bin" "$BASH" "$worker" open-text < "$scratch/open-link"
+[[ ! -e $scratch/payload/omarchy-launch-browser.args ]] || fail 'A link opened without uwsm-app available.'
+
+# Input over 4 MiB is refused before anything is written; exactly 4 MiB opens.
+head -c 4194305 /dev/zero | tr '\0' a > "$scratch/open-oversized"
+expect_failure 1 "${payload_env[@]}" bash "$worker" open-text < "$scratch/open-oversized"
+[[ $(opened_count) == "$opened_before" ]] || fail 'Oversized text left a text file.'
+head -c 4194304 "$scratch/open-oversized" > "$scratch/open-limit"
+expect_success "${payload_env[@]}" bash "$worker" open-text < "$scratch/open-limit"
+cmp -- "$scratch/open-limit" "$scratch/payload/editor.text" || fail 'Text at the limit was not opened intact.'
+long_url="https://example.com/$(head -c 8200 /dev/zero | tr '\0' a)"
+printf '%s' "$long_url" > "$scratch/open-long-link"
+expect_failure 1 "${payload_env[@]}" bash "$worker" open-text < "$scratch/open-long-link"
+
+# XDG_STATE_HOME is honored like the stock helper, and must be absolute; a
+# symlinked text directory is refused.
+expect_success "${payload_env[@]}" XDG_STATE_HOME="$scratch/xdg-state" bash "$worker" open-text < "$scratch/payload-text"
+[[ $(sed -n 2p "$scratch/payload/omarchy-launch-editor.args") == "$scratch/xdg-state/omarchy/clipboard-open/clipboard."*.txt ]] \
+  || fail 'XDG_STATE_HOME was not used for opened text.'
+[[ $(stat -c '%a' -- "$scratch/xdg-state/omarchy/clipboard-open") == 700 ]] || fail 'The XDG text directory is not private.'
+expect_failure 1 "${payload_env[@]}" XDG_STATE_HOME=relative bash "$worker" open-text < "$scratch/payload-text"
+mkdir -p -- "$scratch/link-state/omarchy" "$scratch/link-target"
+ln -s -- "$scratch/link-target" "$scratch/link-state/omarchy/clipboard-open"
+expect_failure 1 "${payload_env[@]}" XDG_STATE_HOME="$scratch/link-state" bash "$worker" open-text < "$scratch/payload-text"
+link_target_children=("$scratch/link-target"/*)
+(( ${#link_target_children[@]} == 0 )) || fail 'Opened text followed a symlinked directory.'
+: | expect_failure 1 "${payload_env[@]}" bash "$worker" open-text
+expect_failure 1 "${payload_env[@]}" bash "$worker" open-text extra < "$scratch/payload-text"
+[[ ! -e $scratch/injected ]] || fail 'Opened pinned text was evaluated.'
+
 # The fake controls only the editor boundary. All duplication, publication,
 # permissions, waiting, signal handling, and cleanup use the real worker/coreutils.
 mkdir -- "$scratch/editor-bin"
@@ -186,7 +572,6 @@ chmod 700 -- "$scratch/editor-bin/omasnap"
 mkdir -- "$scratch/invalid-suffix"
 expect_failure 1 env PATH="$scratch/editor-bin:$PATH" CLIPBOARD_TEST_CONTROL="$scratch/invalid-suffix" CLIPBOARD_TEST_IMMEDIATE=1 bash "$worker" edit "$source" 'png/../../outside'
 [[ ! -e $scratch/invalid-suffix/image ]] || fail 'An invalid suffix reached the editor.'
-mkdir -- "$scratch/no-editor"
 expect_failure 127 env PATH="$scratch/no-editor" "$BASH" "$worker" edit "$source" png
 
 # A failed private copy for the editor must never leave an image or its directory.
@@ -278,5 +663,6 @@ finish_editor 2 fail 37
 interpreter=/usr/bin/python3
 [[ -x $interpreter ]] || fail 'The system Python 3 interpreter is unavailable.'
 "$interpreter" -I -S -B "$repository/tests/clipboard-copy.py" || fail 'Copy helper regressions failed.'
+"$interpreter" -I -S -B "$repository/tests/clipboard-pins.py" || fail 'Pinned-image helper regressions failed.'
 
 printf 'Clipboard file safety regressions passed.\n'

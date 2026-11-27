@@ -667,4 +667,217 @@ assert.equal(countTrimmed.truncated, true);
 assert.equal(countTrimmed.entries.length, history.maxHistoryEntries);
 assert.equal(countTrimmed.entries[0].text, "newest");
 
+// Pin names: single line, control characters removed, trimmed, at most 120 code units.
+assert.equal(history.normalizePinName("  Deploy\r\nnotes\tv2\u2028end  "), "Deploy notes v2 end");
+assert.equal(history.normalizePinName("a\u0000b\u0007c\u007fd\u009fe\u001b[31m"), "abcde[31m");
+assert.equal(history.normalizePinName(" \t\n "), "");
+assert.equal(history.normalizePinName(42), "");
+assert.equal(history.normalizePinName("x".repeat(200)).length, history.maxPinNameLength);
+// A cut never leaves half of a surrogate pair or trailing whitespace.
+assert.equal(history.normalizePinName("x".repeat(119) + "😀"), "x".repeat(119));
+assert.equal(history.normalizePinName("x".repeat(118) + " 😀"), "x".repeat(118));
+assert.equal(history.normalizePinName("<b>bold</b> &amp;"), "<b>bold</b> &amp;");
+
+const pinnedAt = "2026-11-26T12:00:00.000Z";
+const imageHash = "a".repeat(64);
+const imageSource = "/home/user/.local/state/omarchy/clipboard-images/capture.png";
+const imageCopy = "/home/user/.local/state/omarchy/clipboard-plus-pins/" + imageHash + ".png";
+const fileSource = "/home/user/Pictures/photo one.png";
+const fileUriText = "file:///home/user/Pictures/photo%20one.png";
+
+let pinList = [];
+let added = history.addPin(pinList, { type: "text", text: "alpha secret" }, { pinnedAt });
+assert.equal(added.status, "ok");
+pinList = added.pins;
+added = history.addPin(pinList, { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
+  { pinnedAt, sourcePath: imageSource });
+assert.equal(added.status, "ok");
+pinList = added.pins;
+added = history.addPin(pinList, { type: "text", text: fileUriText }, { pinnedAt, name: " Photo\n" });
+assert.equal(added.status, "ok");
+pinList = added.pins;
+// Newest first; the name is normalized on the way in.
+assert.deepEqual(pinList.map((pin) => pin.entry.type), ["text", "image", "text"]);
+assert.equal(pinList[0].name, "Photo");
+assert.equal(pinList[2].entry.text, "alpha secret");
+// Duplicates match by entry key, a single file's path, or an image's original location.
+assert.equal(history.addPin(pinList, { type: "text", text: "alpha secret" }, { pinnedAt }).status, "duplicate");
+assert.equal(history.addPin(pinList, { type: "image", path: imageSource, mime: "image/png" }, { pinnedAt }).status, "duplicate");
+assert.equal(history.addPin(pinList, { type: "text", text: "file://" + fileSource.replace(" ", "%20") + "\n" }, { pinnedAt }).status,
+  "duplicate");
+assert.equal(history.findPinIndex(pinList, { type: "image", path: imageSource, mime: "image/png" }), 1);
+// Stock capture names images by content hash, so the same bytes captured again match the pin.
+assert.equal(history.findPinIndex(pinList,
+  { type: "image", path: "/elsewhere/clipboard-images/" + imageHash + ".png", mime: "image/png" }), 1);
+assert.equal(history.findPinIndex(pinList,
+  { type: "image", path: "/elsewhere/clipboard-images/" + "c".repeat(64) + ".png", mime: "image/png" }), -1);
+assert.equal(history.findPinIndex(pinList, "alpha secret"), 2);
+assert.equal(history.findPinIndex(pinList, "not pinned"), -1);
+assert.equal(history.findPinByKey(pinList, "text:alpha secret"), 2);
+assert.equal(history.findPinByKey(pinList, ""), -1);
+// Oversized and placeholder entries cannot be pinned; their payload is not retained.
+assert.equal(history.addPin([], { type: "text", text: "x".repeat(history.maxEntryTextLength + 1) }, { pinnedAt }).status, "oversized");
+assert.equal(history.addPin([], { type: "text", text: "", oversized: true, originalLength: history.maxEntryTextLength + 1 },
+  { pinnedAt }).status, "invalid");
+assert.equal(history.addPin([], { type: "text", text: "  " }, { pinnedAt }).status, "invalid");
+assert.equal(history.addPin([], { type: "text", text: "no timestamp" }, {}).status, "invalid");
+// Only image pins carry a source path; a copied file URI stays a plain text payload.
+assert.equal(history.addPin([], { type: "text", text: "relative source" }, { pinnedAt, sourcePath: "/tmp/x.png" }).status, "invalid");
+assert.equal(history.addPin([], { type: "text", text: fileUriText }, { pinnedAt, sourcePath: fileSource }).status, "invalid");
+assert.equal(history.addPin([], { type: "image", path: imageCopy, mime: "image/png" }, { pinnedAt, sourcePath: "relative.png" }).status,
+  "invalid");
+
+// The cap is 50; a full list is refused without changing it.
+const fullPins = [];
+for (let index = 0; index < history.maxPins; index++)
+  fullPins.push({ entry: { type: "text", text: "pin " + index }, pinnedAt });
+const full = history.addPin(fullPins, { type: "text", text: "one more" }, { pinnedAt });
+assert.equal(full.status, "full");
+assert.equal(full.pins.length, history.maxPins);
+assert.equal(history.addPin(fullPins, { type: "text", text: "pin 3" }, { pinnedAt }).status, "duplicate");
+assert.equal(history.validatePins({ version: 1, pins: fullPins }).status, "ok");
+assert.equal(history.validatePins({ version: 1, pins: fullPins.concat({ entry: "extra", pinnedAt }) }).status, "oversized");
+
+// Serialization round-trips through the parser and stores only stock-format entries.
+const serializedPins = history.serializePins(pinList);
+assert.equal(serializedPins.status, "ok");
+const storedPins = JSON.parse(serializedPins.text);
+assert.equal(storedPins.version, 1);
+assert.deepEqual(storedPins.pins[1], {
+  entry: { type: "image", path: imageCopy, mime: "image/png", capturedAt: "2026-11-26 10:00" },
+  pinnedAt,
+  sourcePath: imageSource,
+});
+assert.deepEqual(storedPins.pins[2], { entry: { type: "text", text: "alpha secret" }, pinnedAt });
+assert.equal(storedPins.pins[0].name, "Photo");
+assert.ok(serializedPins.text.endsWith("}\n"));
+const reparsedPins = history.parsePins(serializedPins.text);
+assert.equal(reparsedPins.status, "ok");
+assert.deepEqual(reparsedPins.pins, serializedPins.pins);
+
+// The caller reads a missing file as no pins. An existing file must validate
+// completely, even when empty, or the whole file is refused (and stays read-only)
+// rather than partially repaired.
+assert.deepEqual(history.parsePins(""), { status: "invalid", pins: [] });
+assert.deepEqual(history.parsePins(" \n"), { status: "invalid", pins: [] });
+for (const corrupt of [
+  "{", "[]", "null", JSON.stringify({ version: 2, pins: [] }), JSON.stringify({ pins: [] }),
+  JSON.stringify({ version: 1, pins: {} }),
+  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: 5 }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: "text" }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt: "a\nb" }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: "text", pinnedAt, name: 7 }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: { type: "image", path: "relative.png" }, pinnedAt }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: { type: "text", text: "", oversized: true, originalLength: 2000000 }, pinnedAt }] }),
+  JSON.stringify({ version: 1, pins: [{ entry: "same", pinnedAt }, { entry: { type: "text", text: "same" }, pinnedAt }] }),
+]) {
+  assert.equal(history.parsePins(corrupt).status, "invalid", corrupt);
+}
+assert.equal(history.parsePins(" ".repeat(history.maxPinsFileBytes) + "{}").status, "oversized");
+assert.equal(history.parsePins(JSON.stringify({ version: 1, pins: [{ entry: "x".repeat(history.maxEntryTextLength + 1), pinnedAt }] })).status,
+  "oversized");
+assert.equal(history.serializePins([{ entry: "ok", pinnedAt: "" }]).status, "invalid");
+
+// Rename changes only the name; empty restores the default title.
+const renamed = history.renamePin(pinList, 2, "  Work\tlogin ");
+assert.equal(renamed.status, "ok");
+assert.equal(renamed.pins[2].name, "Work login");
+assert.equal(renamed.pins[2].entry, pinList[2].entry);
+assert.equal(pinList[2].name, "");
+assert.equal(history.renamePin(renamed.pins, 2, " \n ").pins[2].name, "");
+assert.equal(history.renamePin(pinList, 9, "x").status, "invalid");
+assert.equal(history.removePinAt(pinList, 1).length, 2);
+assert.equal(history.removePinAt(pinList, 7).length, 3);
+
+// Pinned image files are released only when no other pin references them.
+assert.equal(history.pinImagePath(pinList[1]), imageCopy);
+assert.equal(history.pinImagePath(pinList[0]), "");
+assert.equal(history.pinImagePath(pinList[2]), "");
+assert.equal(history.pinImageReferenced(history.removePinAt(pinList, 1), imageCopy), false);
+assert.equal(history.pinImageReferenced(pinList, imageCopy), true);
+assert.equal(history.pinImageReferenced(pinList, ""), false);
+
+// Display: matching pins first, hidden history duplicates, names searchable, counts complete.
+const pinHistory = parsedEntries([
+  "beta",
+  "alpha secret",
+  { type: "image", path: imageSource, mime: "image/png" },
+  fileUriText,
+  "#ff0000",
+  "https://example.com/page",
+]);
+const preparedPinHistory = history.prepareRows(pinHistory);
+const preparedPinList = history.preparePins(renamed.pins);
+const hiddenKeys = history.pinnedKeySet(renamed.pins);
+assert.deepEqual(preparedPinList.map((row) => [row.pinned, row.pinIndex, row.index]), [[true, 0, -1], [true, 1, -1], [true, 2, -1]]);
+assert.equal(preparedPinList[0].previewText, "photo one.png");
+assert.equal(preparedPinList[0].previewImage, fileSource);
+assert.equal(preparedPinList[0].path, fileSource);
+assert.equal(preparedPinList[0].entryType, "file");
+assert.equal(preparedPinList[1].previewImage, imageCopy);
+assert.equal(preparedPinList[2].name, "Work login");
+let sections = history.displaySections(preparedPinList, preparedPinHistory, "", 60, "all", hiddenKeys);
+assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [0, 1, 2]);
+assert.deepEqual(sections.recent.map((row) => row.index), [0, 4, 5]);
+assert.equal(sections.recentCount, 3);
+assert.equal(sections.total, 6);
+sections = history.displaySections(preparedPinList, preparedPinHistory, "work LOGIN", 60, "all", hiddenKeys);
+assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [2]);
+assert.equal(sections.total, 1);
+sections = history.displaySections(preparedPinList, preparedPinHistory, "secret", 60, "all", hiddenKeys);
+assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [2]);
+assert.deepEqual(sections.recent, []);
+sections = history.displaySections(preparedPinList, preparedPinHistory, "photo", 60, "images", hiddenKeys);
+assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [0]);
+sections = history.displaySections(preparedPinList, preparedPinHistory, "", 60, "colors", hiddenKeys);
+assert.deepEqual([sections.pinned.length, sections.recent.map((row) => row.index)], [0, [4]]);
+sections = history.displaySections(preparedPinList, preparedPinHistory, "", 1, "all", hiddenKeys);
+assert.deepEqual([sections.pinned.length, sections.recent.length, sections.recentCount, sections.total], [3, 1, 3, 6]);
+// Without pins, the display is exactly the history display.
+sections = history.displaySections([], preparedPinHistory, "", 60, "all", history.pinnedKeySet([]));
+assert.deepEqual(sections.recent, history.displayRows(preparedPinHistory, "", 60, "all"));
+assert.equal(sections.total, history.matchCount(preparedPinHistory, "", "all"));
+assert.equal(history.sectionCaption("pinned", 3), "PINNED · 3");
+assert.equal(history.previewCaption("image", 2, 3, true), "IMAGE · PINNED 2 OF 3");
+assert.equal(history.previewCaption("link", 1, 9, false), "LINK · 1 OF 9");
+assert.equal(history.sectionCaption("recent", 12), "RECENT · 12");
+
+// Deleting a pin also removes its history copies; unrelated and invalid records stay.
+const withoutCopies = history.removePinnedFromHistory(pinHistory.concat([{ type: "bogus" }]), renamed.pins[1]);
+assert.equal(withoutCopies.length, pinHistory.length);
+assert.ok(withoutCopies.every((entry) => entry.path !== imageSource));
+assert.equal(history.removePinnedFromHistory(pinHistory, renamed.pins[0]).length, pinHistory.length - 1);
+assert.equal(history.removePinnedFromHistory(pinHistory, renamed.pins[2])[1].type, "image");
+
+// Only an entry whose every non-empty line is one file:// URI is a copied file.
+// Prose containing a file:// line is ordinary text: it neither hides nor deletes
+// the copied file's history entry, nor collides with it in the pins file.
+const copiedFile = "file:///tmp/report%20final.png";
+const proseWithFile = "Attach this:\n" + copiedFile + "\nthanks";
+const otherProse = "See\n" + copiedFile;
+assert.deepEqual(history.entryMatchKeys({ type: "text", text: copiedFile + "\n" }),
+  ["text:" + copiedFile + "\n", "file:/tmp/report final.png"]);
+assert.deepEqual(history.entryMatchKeys({ type: "text", text: proseWithFile }), ["text:" + proseWithFile]);
+assert.deepEqual(history.entryMatchKeys({ type: "text", text: copiedFile + "\nfile:///tmp/b.png" }),
+  ["text:" + copiedFile + "\nfile:///tmp/b.png"]);
+assert.deepEqual(history.entryMatchKeys({ type: "text", text: "  \n" + copiedFile + "\r\n\n" }).length, 2);
+let proseList = history.addPin([], proseWithFile, { pinnedAt }).pins;
+assert.equal(history.addPin(proseList, otherProse, { pinnedAt }).status, "ok");
+assert.equal(history.addPin(proseList, copiedFile, { pinnedAt }).status, "ok");
+proseList = history.addPin(proseList, otherProse, { pinnedAt }).pins;
+proseList = history.addPin(proseList, copiedFile, { pinnedAt }).pins;
+assert.equal(history.validatePins({ version: 1, pins: proseList }).status, "ok");
+assert.equal(history.parsePins(history.serializePins(proseList).text).status, "ok");
+const proseHistory = parsedEntries([copiedFile, proseWithFile, "unrelated"]);
+assert.deepEqual(history.removePinnedFromHistory(proseHistory, proseList[2]).map((entry) => entry.text),
+  [copiedFile, "unrelated"]);
+const proseOnlyKeys = history.pinnedKeySet([proseList[2]]);
+assert.deepEqual(history.displayRows(history.prepareRows(proseHistory), "", 60, "all", proseOnlyKeys).map((row) => row.index),
+  [0, 2]);
+assert.equal(history.findPinIndex(proseList, copiedFile + "\n"), 0);
+
+assert.equal(history.clearHistoryMessage(0), "Delete entire clipboard history?");
+assert.equal(history.clearHistoryMessage(1), "Delete clipboard history? 1 pinned entry is kept.");
+assert.equal(history.clearHistoryMessage(3), "Delete clipboard history? 3 pinned entries are kept.");
+
 console.log("clipboard history model: ok");

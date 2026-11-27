@@ -22,6 +22,7 @@ helpers, so it does not start another `wl-paste` watcher or Quickshell process.
 - Find contextual actions with `Ctrl+.` without changing the clipboard-history query
 - Copy colors as HEX, RGB(A), or HSL(A), or pick a screen color into a draft
 - Save an image copy or annotate it in Omasnap without touching the original
+- Pin up to 50 entries, with optional names, so they survive history limits and clearing
 - Paste, copy, open, remove, or clear history entries from the keyboard
 - Follow the active Omarchy theme through the shell's shared UI components
 
@@ -99,7 +100,8 @@ all numeric or all percentages; modern space notation permits mixed channels.
 
 No extra packages or persistent background services are required. Screen color
 picking uses Omarchy's bundled `hyprpicker`; image editing uses its bundled
-Omasnap annotator. Image saving uses the system Python 3 standard library.
+Omasnap annotator. Image saving and image pinning use the system Python 3
+standard library.
 
 ## Install
 
@@ -136,6 +138,44 @@ The overlay intentionally uses Omarchy's `omarchy-clipboard` layer-shell
 namespace so the stock no-animation rule also applies to Clipboard Plus. The
 plugin IDs remain separate; this only shares the compositor rule.
 
+## Pins
+
+Press `Ctrl+P`, or click the pin that appears at the end of a row on hover, to pin
+the selected entry. Pins stay above the history in every filter and search, under
+`PINNED · n`, followed by `RECENT · n`; with no matching pins the list looks as
+usual. A pinned entry's history copy is hidden from Recent, and Recent numbering
+restarts at `01`. Pins are newest first, and at most 50 are kept; a 51st pin is
+refused rather than replacing an older one.
+
+Pins live in Clipboard Plus's own `~/.local/state/omarchy/clipboard-plus-pins.json`
+(mode 600), never in the stock history, so they survive the stock 500-entry limit and
+*Clear history*, which keeps them and says so. A pinned image gets a private copy,
+named by the SHA-256 of its bytes, in `~/.local/state/omarchy/clipboard-plus-pins/`
+(mode 700), so stock image cleanup cannot break it; unpinning removes the copy when
+no other pin uses it. A copied `file://` image stays a plain text entry. Oversized
+text placeholders cannot be pinned because their contents are not retained.
+
+Paste, copy, open, edit, and the Actions menu use the pin's stored payload, even
+after the entry has left history. Pinned text reaches the clipboard through `wl-copy`
+on standard input, never in a process argument; pasting it re-adds it to the stock
+history as any copy does. Opening pinned text that is not a link writes it to a
+private file in `${XDG_STATE_HOME:-~/.local/state}/omarchy/clipboard-open/`, the same
+directory the stock opener uses, and those files persist afterwards just like the
+stock helper's; delete them when you no longer need them.
+
+Press `F2`, or choose *Rename pin…* in Actions, to name a pin: the title becomes a
+field with the current title selected. `Enter` saves, `Escape` cancels, and an empty
+name (or the default title) restores the default. Names are a single line of at most
+120 characters, and search matches them as well as the content. *Pin with name…*
+pins an entry and opens the field at once. `Ctrl+P` on a pinned row unpins it;
+`Delete` asks first, then unpins and also removes the entry's history copy when
+history can be written.
+
+If the pins file is invalid (including empty), too large, or unreadable, the footer
+says so and pinning stays disabled until it is fixed; the file is never overwritten,
+and history keeps working. A missing pins file simply means no pins. `Ctrl+R`
+re-reads pins as well as history.
+
 ## Actions menu
 
 Press `Ctrl+.` or click **Actions** to open a searchable menu for the selected
@@ -147,6 +187,8 @@ terms must all match the same action. This search never changes the history quer
 
 The menu shows only applicable actions:
 
+- **Pins:** *Pin* and *Pin with name…*, or *Unpin* and *Rename pin…* (`F2`), always
+  first.
 - **Text:** trim lines or trailing whitespace, remove leading tabs, dedent, join
   lines, remove empty or duplicate lines, sort ascending or descending, and change
   case. Sorting is stable, case-insensitive, and lexicographic, not numeric.
@@ -209,11 +251,13 @@ normal cleanup; ordinary closing of the clipboard window remains safe.
 | `Ctrl+Space` | Open or close the expanded preview |
 | `Ctrl+.` | Open or close the searchable actions menu |
 | `Ctrl+E` | Edit the selected text entry |
+| `Ctrl+P` | Pin or unpin the selected entry |
+| `F2` | Rename the selected pin |
 | `Ctrl+1` / `2` / `3` / `4` / `5` | Show all / text / links / images / colors |
 | `Ctrl+T` / `Ctrl+Shift+T` | Cycle filters forward / backward |
-| `Ctrl+R` | Reload history from disk |
-| `Delete` | Remove the selected history entry |
-| `Shift+Delete` | Confirm clearing all history |
+| `Ctrl+R` | Reload history and pins from disk |
+| `Delete` | Remove the selected history entry, or confirm deleting a pin |
+| `Shift+Delete` | Confirm clearing all history (pins are kept) |
 | `Escape` | Clear the search, close a detail view, or close the overlay |
 
 In the text editor:
@@ -231,6 +275,9 @@ contain sensitive information.
 The plugin:
 
 - reads and updates `~/.local/state/omarchy/clipboard-history.json`;
+- stores pins in its own `~/.local/state/omarchy/clipboard-plus-pins.json` and
+  pinned-image copies in `~/.local/state/omarchy/clipboard-plus-pins/`, written
+  atomically with the same entry validation and size limits as history;
 - refuses raw history files over 4 MiB before JSON parsing and retains the
   first 300 disk positions;
 - represents individual text entries over 1,048,576 code units as
@@ -245,8 +292,8 @@ The plugin:
 - invokes Omarchy's packaged `omarchy-clipboard-paste-text`,
   `omarchy-clipboard-paste-file`, and `omarchy-clipboard-open` helpers;
 - stores edited text as a new stock-format history entry and invokes it by
-  history index, so edited clipboard contents are not exposed through process
-  arguments;
+  history index, and sends pinned text to `wl-copy` on standard input, so
+  clipboard contents are not exposed through process arguments;
 - makes no network requests;
 - requests no elevated privileges; and
 - starts no persistent watcher, service, installer, or second Quickshell
@@ -269,8 +316,9 @@ omarchy plugin remove io.github.idr4n.clipboard-plus
 
 ## Development
 
-Run the manifest validator, QML linter, model tests, and image-worker tests from
-the repository root:
+Run the manifest validator, QML linter, model tests, and helper tests from the
+repository root. `tests/clipboard-files.sh` also runs the Python copy and
+pinned-image regressions:
 
 ```sh
 omarchy plugin validate .

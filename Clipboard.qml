@@ -43,6 +43,44 @@ Item {
   property bool historyReadPending: false
   property bool historyReadTimedOut: false
 
+  // Pins live in Clipboard Plus's own file; ClipboardFiles.sh owns its location.
+  property string pinsImageDirectory: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-plus-pins"
+  property var pins: []
+  property string pinsStatus: "loading"
+  property string pinsError: ""
+  property bool pinsBusy: false
+  property bool pinsReadInFlight: false
+  property bool pinsReadTimedOut: false
+  property var pinsReadCallbacks: []
+  // The pin-action message currently shown in historyError, so it can be cleared
+  // without touching unrelated history errors. A "pins unavailable" message clears
+  // once pins are read successfully; other pin errors (a failed save) stay until the
+  // next successful pins write or the overlay reopens.
+  property string pinActionError: ""
+  property bool pinActionErrorIsState: false
+  // Whether the pin error has been on screen; one reported while the overlay was
+  // closed survives the next open and clears on the open after that.
+  property bool pinActionErrorShown: false
+  // Pins file and image updates are killed and reported if they hang.
+  readonly property int pinsJobTimeout: 10000
+  readonly property int pinImageTimeout: 30000
+  readonly property var preparedPins: ClipboardHistory.preparePins(root.pins)
+  readonly property var pinnedKeys: ClipboardHistory.pinnedKeySet(root.pins)
+  readonly property var pinEntries: root.pins.map(function(pin) { return pin.entry })
+  property int pinnedMatchCount: 0
+  property int recentMatchCount: 0
+  property string renamePinKey: ""
+  property string renameInitial: ""
+  property string renameDefault: ""
+  property string renameText: ""
+  property bool renameSelectAll: false
+  property var renameField: null
+  property bool displayRebuildDeferred: false
+  readonly property bool renaming: root.renamePinKey !== ""
+  readonly property int renamePinIndex: root.renaming ? ClipboardHistory.findPinByKey(root.pins, root.renamePinKey) : -1
+  property string confirmKind: "clear"
+  property string confirmPinKey: ""
+
   property bool actionsOpen: false
   property bool actionsFromEditor: false
   property string actionsQuery: ""
@@ -51,6 +89,9 @@ Item {
   property var actionsHistory: null
   property var actionsEntry: null
   property int actionsHistoryIndex: -1
+  property bool actionsPinned: false
+  property var actionsPins: null
+  property int actionsPinIndex: -1
   readonly property var matchingActions: ClipboardHistory.filterActions(root.actionsCatalog, root.actionsQuery)
 
   readonly property var textActions: [
@@ -77,6 +118,7 @@ Item {
   onHistoryReadInFlightChanged: if (root.historyReadInFlight) root.invalidateEntryActions()
   onHistoryWritePendingChanged: if (root.historyWritePending) root.invalidateEntryActions()
   onOpenedChanged: if (!root.opened) {
+    root.cancelRename(false)
     root.closeActions(false)
     root.cancelExternalAction()
   }
@@ -126,6 +168,7 @@ Item {
   // Breathing room between the search field and the list/preview, as in the reference layout.
   property int searchGap: Math.max(root.contentSpacing * 2, Style.space(22))
   property int countHeaderHeight: Math.max(Style.space(16), Style.font.caption + Style.space(6))
+  property int sectionHeaderHeight: Math.max(Style.space(22), Style.font.caption + Style.space(10))
   readonly property real captionLetterSpacing: Style.spaceReal(1.5)
   readonly property real listChromeHeight: card.contentTopInset + card.contentBottomInset
     + root.searchFieldHeight + root.searchGap + root.countHeaderHeight + root.footerHeight + root.contentSpacing * 2
@@ -331,7 +374,11 @@ Item {
   }
 
   function open(payloadJson) {
+    // A pin error already seen is dropped; one that arrived while closed shows now.
+    if (root.pinActionErrorShown) root.clearPinActionError()
+    else if (root.pinActionError) root.pinActionErrorShown = true
     root.cancelExternalAction()
+    root.cancelRename(false)
     root.closeActions(false)
     root.cancelEditedHistoryAction()
     root.opened = true
@@ -346,11 +393,13 @@ Item {
     textEditor.text = ""
     root.disarmPointer()
     root.rebuildDisplay()
+    root.startPinsRead()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
   function close() {
     root.cancelExternalAction()
+    root.cancelRename(false)
     root.cancelEditedHistoryAction()
     root.cancelClearHistory(false)
     root.previewExpanded = false
@@ -375,7 +424,9 @@ Item {
       root.editorError = ""
       root.editorAcceptedText = ""
       textEditor.text = ""
-    } else if (!root.historyContainsOversized) {
+    } else if (!root.historyContainsOversized
+               && (!root.pinActionError || root.historyError !== root.pinActionError)) {
+      // A pending pin error outlives history reloads until the user has seen it.
       root.historyError = ""
     }
     if (root.opened) root.rebuildDisplay()
@@ -436,7 +487,7 @@ Item {
     if (root.historyStatus === "oversized") return "Clipboard history is too large"
     if (root.historyStatus === "unreadable") return "Clipboard history is unavailable"
     if (root.historyStatus === "invalid") return "Clipboard history is invalid"
-    if (root.history.length === 0) return "Clipboard is empty"
+    if (root.history.length === 0 && root.pins.length === 0) return "Clipboard is empty"
     if (!root.filterText) return "No entries for this filter"
     return "No matches for “" + root.filterText + "”"
   }
@@ -533,12 +584,15 @@ Item {
         && root.historyStatus !== "invalid")
       return
     if (root.history.length === 0 && root.historyStatus === "ok") return
+    root.confirmKind = "clear"
+    root.confirmPinKey = ""
     clearConfirm.selectedIndex = 1
     root.clearConfirmOpen = true
   }
 
   function cancelClearHistory(refocus) {
     root.clearConfirmOpen = false
+    root.confirmPinKey = ""
     root.disarmPointer()
     if (refocus === undefined || refocus)
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -558,10 +612,24 @@ Item {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
+  function confirmDialogAccepted() {
+    if (root.confirmKind !== "unpin") {
+      root.confirmClearHistory()
+      return
+    }
+    var pinIndex = ClipboardHistory.findPinByKey(root.pins, root.confirmPinKey)
+    root.cancelClearHistory()
+    if (pinIndex >= 0) root.unpinPinIndex(pinIndex, true)
+  }
+
   function removeDisplayIndex(index) {
-    if (root.historyActionBlocked()) return
     if (index < 0 || index >= displayModel.count) return
     var row = displayModel.get(index)
+    if (row.pinned) {
+      root.requestDeletePinned(row)
+      return
+    }
+    if (root.historyActionBlocked()) return
 
     var previousHistory = root.history
     root.history = ClipboardHistory.removeEntryAt(root.history, row.historyIndex)
@@ -595,10 +663,23 @@ Item {
   }
 
   function rebuildDisplay() {
-    var rows = ClipboardHistory.displayRows(root.preparedHistory, root.filterText, root.displayLimit, root.typeFilter)
-    root.matchCount = ClipboardHistory.matchCount(root.preparedHistory, root.filterText, root.typeFilter)
+    // Rebuilding recreates every row; a rename in progress keeps its row until it ends.
+    if (root.renaming) {
+      root.displayRebuildDeferred = true
+      return
+    }
+    root.displayRebuildDeferred = false
+    var sections = ClipboardHistory.displaySections(root.preparedPins, root.preparedHistory, root.filterText,
+      root.displayLimit, root.typeFilter, root.pinnedKeys)
+    var rows = sections.pinned.concat(sections.recent)
+    var sectioned = sections.pinned.length > 0
 
+    // Empty the model before any count that delegates or captions bind to changes.
     displayModel.clear()
+    root.pinnedMatchCount = sections.pinned.length
+    root.recentMatchCount = sections.recentCount
+    root.matchCount = sections.total
+
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i]
       var color = row.colorDetails
@@ -606,6 +687,7 @@ Item {
         entryType: row.entryType,
         fullText: row.fullText,
         previewText: row.previewText,
+        title: row.name || row.previewText,
         subtitle: root.rowSubtitle(row),
         previewImage: row.previewImage ? Util.fileUrl(row.previewImage) : "",
         swatchColor: color ? Qt.rgba(color.red, color.green, color.blue, color.alpha) : Qt.rgba(0, 0, 0, 0),
@@ -615,7 +697,10 @@ Item {
         linkDomain: row.linkDomain || "",
         path: row.path,
         mime: row.mime,
-        historyIndex: row.index
+        historyIndex: row.index,
+        pinned: row.pinned,
+        pinIndex: row.pinIndex,
+        section: sectioned ? (row.pinned ? "pinned" : "recent") : ""
       })
     }
 
@@ -663,6 +748,7 @@ Item {
 
   function setTypeFilter(nextFilter) {
     if (root.typeFilters.indexOf(nextFilter) < 0) return
+    root.cancelRename(false)
     root.typeFilter = nextFilter
     root.selectedIndex = 0
     root.cursorActive = true
@@ -713,6 +799,10 @@ Item {
   }
 
   function applySelected(row) {
+    if (row && row.pinned) {
+      root.usePinnedRow(row, "paste")
+      return
+    }
     if (root.historyActionBlocked()) return
     if (!row) return
     root.opened = false
@@ -724,6 +814,10 @@ Item {
   }
 
   function copySelected(row) {
+    if (row && row.pinned) {
+      root.usePinnedRow(row, "copy")
+      return
+    }
     if (root.historyActionBlocked()) return
     if (!row) return
     root.opened = false
@@ -735,10 +829,54 @@ Item {
   }
 
   function openSelected(row) {
+    if (row && row.pinned) {
+      root.usePinnedRow(row, "open")
+      return
+    }
     if (root.historyActionBlocked()) return
     if (!row) return
     root.opened = false
     Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
+  }
+
+  // A pin's stored payload, never a history index: pinned entries may have left
+  // history. Text reaches the worker on stdin only, never as an argument; images
+  // use the stock file helper with the pin's validated private copy.
+  function usePinnedRow(row, mode) {
+    var pin = root.pins[row.pinIndex]
+    if (!pin) return
+    var entry = pin.entry
+    if (entry.type === "image") {
+      if (!root.validActionPath(entry.path)) {
+        root.reportPinError("Pinned image path is invalid")
+        return
+      }
+      root.opened = false
+      if (mode === "open") {
+        Quickshell.execDetached(["omasnap", "--notify", entry.path])
+        return
+      }
+      var command = [root.omarchyPath + "/bin/omarchy-clipboard-paste-file"]
+      if (mode === "copy") command.push("--copy-only")
+      Quickshell.execDetached(command.concat([entry.mime, entry.path]))
+      return
+    }
+    if (typeof entry.text !== "string" || entry.text.length === 0
+        || entry.text.length > ClipboardHistory.maxEntryTextLength) return
+    root.opened = false
+    var operation = mode === "open" ? "open-text" : "paste-text"
+    var operands = mode === "open" ? [] : [mode === "copy" ? "copy" : "paste"]
+    root.runWorkerJob(operation, operands, entry.text, function(exitCode, output, errors) {
+      // The overlay has usually closed by now: the error stays for the next open.
+      if (exitCode !== 0 || output !== "ok\n")
+        root.reportPinError(root.jobError("Could not use the pinned entry", exitCode, errors))
+    })
+  }
+
+  function rowText(row) {
+    return row.pinned
+      ? ClipboardHistory.entryText(root.pinEntries, row.pinIndex)
+      : ClipboardHistory.entryText(root.history, row.historyIndex)
   }
 
   function invalidateEntryActions() {
@@ -755,6 +893,7 @@ Item {
       return
     }
     if (!root.opened || root.clearConfirmOpen || root.externalBusy) return
+    root.cancelRename(false)
 
     var catalog
     root.actionsFromEditor = root.editorOpen
@@ -765,11 +904,26 @@ Item {
       ].concat(root.textActions)
     } else {
       var row = root.selectedRow()
-      if (!row || root.historyActionBlocked() || root.historyStatus !== "ok") return
-      root.actionsHistory = root.history
-      root.actionsHistoryIndex = row.historyIndex
-      root.actionsEntry = root.history[row.historyIndex]
+      if (!row) return
+      if (row.pinned) {
+        root.actionsPinned = true
+        root.actionsPins = root.pins
+        root.actionsPinIndex = row.pinIndex
+      } else {
+        if (root.historyActionBlocked() || root.historyStatus !== "ok") return
+        root.actionsPinned = false
+        root.actionsHistory = root.history
+        root.actionsHistoryIndex = row.historyIndex
+        root.actionsEntry = root.history[row.historyIndex]
+      }
       catalog = []
+      if (row.pinned) {
+        catalog.push({ id: "unpin", label: "Unpin", aliases: ["remove pin unstick"], shortcut: "Ctrl+P" })
+        catalog.push({ id: "rename-pin", label: "Rename pin…", aliases: ["name title label"], shortcut: "F2" })
+      } else if (row.entryType !== "oversized") {
+        catalog.push({ id: "pin", label: "Pin", aliases: ["keep favorite stick"], shortcut: "Ctrl+P" })
+        catalog.push({ id: "pin-with-name", label: "Pin with name…", aliases: ["keep favorite rename title label"] })
+      }
       if (row.entryType === "link") {
         catalog.push({ id: "open-link", label: "Open in browser", aliases: ["launch URL", "visit link"], shortcut: "Alt+Enter" })
         catalog.push({ id: "copy-domain", label: "Copy domain", aliases: ["hostname host"] })
@@ -794,7 +948,9 @@ Item {
           catalog.push({ id: "edit", label: "Edit text", aliases: ["modify"], shortcut: "Ctrl+E" })
         catalog = catalog.concat(root.textActions)
       }
-      catalog.push({ id: "remove", label: "Remove entry", aliases: ["delete"], shortcut: "Delete", destructive: true })
+      catalog.push(row.pinned
+        ? { id: "remove", label: "Delete pinned entry", aliases: ["remove unpin"], shortcut: "Delete", destructive: true }
+        : { id: "remove", label: "Remove entry", aliases: ["delete"], shortcut: "Delete", destructive: true })
     }
     root.actionsQuery = ""
     root.actionsCatalog = catalog
@@ -815,13 +971,21 @@ Item {
     root.actionsHistory = null
     root.actionsEntry = null
     root.actionsHistoryIndex = -1
+    root.actionsPinned = false
+    root.actionsPins = null
+    root.actionsPinIndex = -1
     root.disarmPointer()
     if (restoreFocus === false) return
     Qt.callLater(function() {
       if (!root.opened || root.actionsOpen || root.externalBusy) return
-      if (root.editorOpen) textEditor.forceActiveFocus()
-      else keyCatcher.forceActiveFocus()
+      root.restoreFocus()
     })
+  }
+
+  function restoreFocus() {
+    if (root.renaming && root.renameField) root.renameField.forceActiveFocus()
+    else if (root.editorOpen) textEditor.forceActiveFocus()
+    else keyCatcher.forceActiveFocus()
   }
 
   function selectAction(delta) {
@@ -843,19 +1007,28 @@ Item {
         root.closeActions()
         return
       }
-    } else if (!row || root.actionsHistory !== root.history
-        || root.actionsHistoryIndex !== row.historyIndex
-        || root.actionsEntry !== root.history[row.historyIndex]
-        || root.historyActionBlocked()) {
+    } else if (!row || !!row.pinned !== root.actionsPinned
+        || (root.actionsPinned
+          ? root.actionsPins !== root.pins || root.actionsPinIndex !== row.pinIndex
+          : root.actionsHistory !== root.history
+            || root.actionsHistoryIndex !== row.historyIndex
+            || root.actionsEntry !== root.history[row.historyIndex]
+            || root.historyActionBlocked())) {
       root.closeActions()
       return
     }
 
     root.closeActions()
     if (selectedAction.transform) {
-      root.transformEditorText(action, fromEditor ? root.editorAcceptedText : ClipboardHistory.entryText(root.history, row.historyIndex))
+      root.transformEditorText(action, fromEditor ? root.editorAcceptedText : root.rowText(row))
     } else if (fromEditor) {
       if (action === "paste" || action === "copy") root.finishEditing(action === "copy")
+    } else if (action === "pin" || action === "unpin" || action === "pin-with-name") {
+      root.togglePinAt(root.selectedIndex, action === "pin-with-name")
+    } else if (action === "rename-pin") {
+      // closeActions above defers its focus restore to restoreFocus(), which
+      // returns focus to the rename field once it exists.
+      root.startRename()
     } else if (action === "paste") {
       root.applySelected(row)
     } else if (action === "copy") {
@@ -929,8 +1102,7 @@ Item {
     }
     Qt.callLater(function() {
       if (!root.opened || root.externalBusy || context.generation !== root.externalGeneration) return
-      if (root.editorOpen) textEditor.forceActiveFocus()
-      else keyCatcher.forceActiveFocus()
+      root.restoreFocus()
     })
   }
 
@@ -949,9 +1121,12 @@ Item {
     job.running = true
   }
 
+  function filesHelper() {
+    return ClipboardHistory.decodeFileUri(String(Qt.resolvedUrl("ClipboardFiles.sh")))
+  }
+
   function runFileOperation(context, phase, operation, operands) {
-    var helper = ClipboardHistory.decodeFileUri(String(Qt.resolvedUrl("ClipboardFiles.sh")))
-    root.runExternalProcess(context, phase, ["bash", helper, operation].concat(operands))
+    root.runExternalProcess(context, phase, ["bash", root.filesHelper(), operation].concat(operands))
   }
 
   function startColorPicker() {
@@ -1037,7 +1212,9 @@ Item {
     root.expandedTotalLength = 0
 
     if (root.expandedKind === "text") {
-      var preview = ClipboardHistory.textPreview(root.history, row.historyIndex, 65536)
+      var preview = row.pinned
+        ? ClipboardHistory.textPreview(root.pinEntries, row.pinIndex, 65536)
+        : ClipboardHistory.textPreview(root.history, row.historyIndex, 65536)
       root.expandedText = preview.text
       root.expandedTruncated = preview.truncated
       root.expandedTotalLength = preview.totalLength
@@ -1061,7 +1238,7 @@ Item {
       return
     }
 
-    root.openEditorText(ClipboardHistory.entryText(root.history, row.historyIndex))
+    root.openEditorText(root.rowText(row))
   }
 
   function reportTextError(message) {
@@ -1206,7 +1383,363 @@ Item {
     Quickshell.execDetached(command)
   }
 
-  Component.onCompleted: root.scheduleHistoryReload()
+  function pinsStatusMessage(status) {
+    if (status === "oversized") return "Pins file exceeds its limits; pinning is disabled until it is fixed"
+    if (status === "unreadable") return "Pins file is unreadable; pinning is disabled until it is fixed"
+    return "Pins file is invalid; pinning is disabled until it is fixed"
+  }
+
+  function jobError(prefix, exitCode, errors) {
+    var detail = String(errors || "").trim().replace(/\s+/g, " ").slice(0, 300)
+    return prefix + (detail ? ": " + detail : " (exit " + exitCode + ")")
+  }
+
+  // Pins are read when the overlay opens. A pins update already in flight is the
+  // newer state, so it is not replaced by a read.
+  // AFTERREAD, if given, runs once the read finishes, with whether it succeeded.
+  function startPinsRead(afterRead) {
+    if (afterRead) {
+      if (root.pinsBusy) {
+        afterRead(false)
+        return
+      }
+      root.pinsReadCallbacks = root.pinsReadCallbacks.concat([afterRead])
+    }
+    if (root.pinsReadInFlight || root.pinsBusy) return
+    root.pinsReadInFlight = true
+    root.pinsReadTimedOut = false
+    pinsReadProcess.command = ["/usr/bin/env", "bash", root.filesHelper(), "read-pins"]
+    pinsReadProcess.running = true
+    pinsReadWatchdog.restart()
+  }
+
+  function finishPinsRead(exitCode) {
+    if (!root.pinsReadInFlight) return
+    pinsReadWatchdog.stop()
+    root.pinsReadInFlight = false
+    var result
+    // Status 3 with no output: there is no pins file yet, so there are no pins.
+    if (!root.pinsReadTimedOut && exitCode === 3 && pinsReadOutput.data.byteLength === 0) result = { status: "ok", pins: [] }
+    else if (root.pinsReadTimedOut || exitCode !== 0) result = { status: "unreadable", pins: [] }
+    else if (pinsReadOutput.data.byteLength > ClipboardHistory.maxPinsFileBytes) result = { status: "oversized", pins: [] }
+    else result = ClipboardHistory.parsePins(pinsReadOutput.text)
+    root.pinsStatus = result.status
+    root.pinsError = result.status === "ok" ? "" : root.pinsStatusMessage(result.status)
+    if (result.status === "ok") root.clearPinActionError(true)
+    root.setPins(result.status === "ok" ? result.pins : [])
+    var callbacks = root.pinsReadCallbacks
+    root.pinsReadCallbacks = []
+    for (var i = 0; i < callbacks.length; i++) callbacks[i](result.status === "ok")
+  }
+
+  // Rebuild only after the assignment has completed, so every binding derived from
+  // pins (prepared rows, hidden keys) is current.
+  function setPins(next) {
+    root.pins = next
+    root.invalidateEntryActions()
+    if (root.renaming && ClipboardHistory.findPinByKey(root.pins, root.renamePinKey) < 0) root.cancelRename(true)
+    if (root.opened) root.rebuildDisplay()
+  }
+
+  // A corrupt, oversized, or unreadable pins file is never overwritten: every pin
+  // change is refused until the file is fixed and read again.
+  function pinsActionBlocked() {
+    var message = ""
+    if (root.pinsReadInFlight || root.pinsStatus === "loading") message = "Pinned entries are still loading"
+    else if (root.pinsStatus !== "ok") message = root.pinsError || root.pinsStatusMessage(root.pinsStatus)
+    else if (root.pinsBusy) message = "Pinned entries are still being updated"
+    if (message) root.reportPinError(message, true)
+    return message !== ""
+  }
+
+  // A positive timeout kills a job that has not finished in time and reports it as
+  // timed out; the callback still runs exactly once.
+  function runWorkerJob(operation, operands, input, callback, timeout) {
+    var groupJob = operation === "write-pins" || operation === "pin-image" || operation === "unpin-image"
+    var token = groupJob ? root.jobToken() : ""
+    var properties = {
+      phase: operation,
+      callback: callback,
+      input: input || "",
+      timeout: timeout || 0,
+      groupJob: groupJob,
+      token: token,
+      command: ["/usr/bin/env", "bash", root.filesHelper(), operation].concat(operands)
+    }
+    if (groupJob) properties.environment = { CLIPBOARD_PLUS_JOB_TOKEN: token }
+    var job = externalProcessComponent.createObject(root, properties)
+    if (!job) {
+      callback(-1, "", "Could not start the clipboard worker")
+      return
+    }
+    job.requested = true
+    job.running = true
+  }
+
+  // Identifies one pins job to stop-group. Not a secret: it only has to be unique,
+  // so a process group number reused after the job ended is never mistaken for it.
+  function jobToken() {
+    var token = ""
+    while (token.length < 32)
+      token += ("00000000" + Math.floor(Math.random() * 0x100000000).toString(16)).slice(-8)
+    return token.slice(0, 32)
+  }
+
+  function writePins(next, onSuccess, onFailure) {
+    if (root.pinsActionBlocked()) {
+      if (onFailure) onFailure()
+      return
+    }
+    var serialized = ClipboardHistory.serializePins(next)
+    if (serialized.status !== "ok") {
+      root.reportPinError(serialized.status === "oversized"
+        ? "Pinned entries would exceed their size limit"
+        : "Could not save pinned entries")
+      if (onFailure) onFailure()
+      return
+    }
+    root.pinsBusy = true
+    root.runWorkerJob("write-pins", [], serialized.text, function(exitCode, output, errors) {
+      root.pinsBusy = false
+      if (exitCode !== 0 || output !== "ok\n") {
+        root.reportPinError(root.jobError("Could not save pinned entries", exitCode, errors))
+        // The file may or may not have been replaced (a failure or timeout can come
+        // after the rename). Read back what is on disk first; failure cleanup runs
+        // only against that state, and not at all if it cannot be read.
+        root.startPinsRead(function(readOk) {
+          if (readOk && onFailure) onFailure()
+        })
+        return
+      }
+      root.clearPinActionError()
+      root.setPins(serialized.pins)
+      if (onSuccess) onSuccess()
+    }, root.pinsJobTimeout)
+  }
+
+  function validPinnedImagePath(path) {
+    var prefix = root.pinsImageDirectory + "/"
+    return typeof path === "string" && path.indexOf(prefix) === 0
+      && /^[0-9a-f]{64}\.(png|jpg|jpeg|webp|gif|bmp|tif|tiff)$/.test(path.slice(prefix.length))
+  }
+
+  function reportPinError(message, stateError) {
+    root.historyError = message
+    root.pinActionError = message
+    root.pinActionErrorIsState = stateError === true
+    root.pinActionErrorShown = root.opened
+  }
+
+  function clearPinActionError(stateOnly) {
+    if (stateOnly && !root.pinActionErrorIsState) return
+    if (root.pinActionError && root.historyError === root.pinActionError) root.historyError = ""
+    root.pinActionError = ""
+    root.pinActionErrorIsState = false
+    root.pinActionErrorShown = false
+  }
+
+  // Remove a private pinned-image copy that no pin references any more, judged only
+  // against pins confirmed from disk: an unreadable or unread pins file may still
+  // reference the same content-named copy.
+  function releasePinnedImage(path) {
+    if (!path || !root.validPinnedImagePath(path) || root.pinsStatus !== "ok" || root.pinsReadInFlight
+        || ClipboardHistory.pinImageReferenced(root.pins, path)) return
+    root.pinsBusy = true
+    root.runWorkerJob("unpin-image", [path], "", function(exitCode, output, errors) {
+      root.pinsBusy = false
+      if (exitCode !== 0 || output !== "ok\n")
+        root.reportPinError(root.jobError("Could not remove the pinned image copy", exitCode, errors))
+    }, root.pinsJobTimeout)
+  }
+
+  function togglePinAt(index, rename) {
+    if (index < 0 || index >= displayModel.count) return
+    root.cursorActive = true
+    root.selectedIndex = index
+    var row = displayModel.get(index)
+    if (row.pinned && !rename) root.unpinPinIndex(row.pinIndex, false)
+    else root.pinRow(row, rename)
+  }
+
+  function pinRow(row, rename) {
+    if (row.pinned) {
+      if (rename) root.startRename()
+      return
+    }
+    if (row.entryType === "oversized") {
+      root.reportPinError("Oversized text cannot be pinned; its contents are not retained")
+      return
+    }
+    if (root.pinsActionBlocked()) return
+    if (root.pins.length >= ClipboardHistory.maxPins) {
+      root.reportPinError("Pin limit reached (" + ClipboardHistory.maxPins + "); unpin an entry first")
+      return
+    }
+    var entry = ClipboardHistory.normalizeEntry(root.history[row.historyIndex])
+    if (!entry || entry.oversized) {
+      root.reportPinError("Could not pin this entry")
+      return
+    }
+    if (entry.type !== "image") {
+      root.addPinnedEntry(entry, "", "", rename)
+      return
+    }
+    var imageSource = entry.path
+    // Pinned images get a private, content-named copy so stock image cleanup cannot break them.
+    var suffix = root.imageSuffix(row)
+    if (!root.validActionPath(imageSource) || !suffix) {
+      root.reportPinError("Pinning an image requires a valid local image path")
+      return
+    }
+    root.pinsBusy = true
+    root.runWorkerJob("pin-image", [imageSource, suffix], "", function(exitCode, output, errors) {
+      root.pinsBusy = false
+      var copy = output.split("\n")[0]
+      if (exitCode !== 0 || output !== copy + "\nok\n" || !root.validPinnedImagePath(copy)) {
+        root.reportPinError(root.jobError("Could not copy the image for pinning", exitCode, errors))
+        return
+      }
+      // The copy is published before the pins file refers to it.
+      root.addPinnedEntry({ type: "image", path: copy, mime: entry.mime, capturedAt: entry.capturedAt },
+        imageSource, copy, rename)
+    }, root.pinImageTimeout)
+  }
+
+  function addPinnedEntry(entry, sourcePath, copy, rename) {
+    var added = ClipboardHistory.addPin(root.pins, entry, {
+      pinnedAt: new Date().toISOString(),
+      sourcePath: sourcePath || undefined
+    })
+    if (added.status !== "ok") {
+      root.reportPinError(added.status === "full"
+        ? "Pin limit reached (" + ClipboardHistory.maxPins + "); unpin an entry first"
+        : added.status === "duplicate" ? "This entry is already pinned"
+        : added.status === "oversized" ? "Pinned entries would exceed their size limit"
+        : "Could not pin this entry")
+      root.releasePinnedImage(copy)
+      return
+    }
+    var key = ClipboardHistory.pinKey(added.pins[0])
+    root.writePins(added.pins, function() {
+      var found = root.selectPinKey(key)
+      // Rename only the visible new pin, and only when nothing else has taken over.
+      if (rename && found && root.opened && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
+          && !root.externalBusy && !root.previewExpanded)
+        root.startRename()
+    }, function() {
+      root.releasePinnedImage(copy)
+    })
+  }
+
+  function selectPinKey(key) {
+    var pinIndex = ClipboardHistory.findPinByKey(root.pins, key)
+    for (var i = 0; i < displayModel.count; i++) {
+      var row = displayModel.get(i)
+      if (row.pinned && row.pinIndex === pinIndex) {
+        root.cursorActive = true
+        root.selectedIndex = i
+        resultList.positionViewAtIndex(i, ListView.Contain)
+        return true
+      }
+    }
+    return false
+  }
+
+  function unpinPinIndex(index, removeHistory) {
+    if (root.pinsActionBlocked()) return
+    var pin = root.pins[index]
+    if (!pin) return
+    var image = ClipboardHistory.pinImagePath(pin)
+    root.writePins(ClipboardHistory.removePinAt(root.pins, index), function() {
+      if (removeHistory) root.removeHistoryCopies(pin)
+      root.releasePinnedImage(image)
+    }, null)
+  }
+
+  // Unpinning never depends on stock history: the history copy is removed only when
+  // it is loaded and history writes are currently allowed.
+  function removeHistoryCopies(pin) {
+    if (root.historyStatus !== "ok" || root.historyContainsOversized || root.historyWritePending
+        || root.historyReadPending || root.historyReadInFlight) return
+    var next = ClipboardHistory.removePinnedFromHistory(root.history, pin)
+    if (next.length === root.history.length) return
+    var previousHistory = root.history
+    root.history = next
+    if (!root.saveHistory()) {
+      root.history = previousHistory
+      return
+    }
+    root.disarmPointer()
+    root.rebuildDisplay()
+  }
+
+  function requestDeletePinned(row) {
+    if (root.pinsActionBlocked()) return
+    var pin = root.pins[row.pinIndex]
+    if (!pin) return
+    root.cancelRename(false)
+    root.closeActions(false)
+    root.confirmKind = "unpin"
+    root.confirmPinKey = ClipboardHistory.pinKey(pin)
+    clearConfirm.selectedIndex = 1
+    root.clearConfirmOpen = true
+  }
+
+  function startRename() {
+    var row = root.selectedRow()
+    if (!row) return
+    if (!row.pinned) {
+      root.reportPinError("Only pinned entries can be renamed; Ctrl+P pins the selected entry")
+      return
+    }
+    if (root.pinsActionBlocked()) return
+    var pin = root.pins[row.pinIndex]
+    if (!pin) return
+    root.closeActions(false)
+    if (root.previewExpanded) root.previewExpanded = false
+    root.historyError = ""
+    root.renameDefault = ClipboardHistory.normalizePinName(row.previewText)
+    root.renameInitial = pin.name ? pin.name : root.renameDefault
+    root.renameText = root.renameInitial
+    root.renameSelectAll = true
+    root.renamePinKey = ClipboardHistory.pinKey(pin)
+    resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+  }
+
+  function cancelRename(refocus) {
+    if (!root.renaming) return
+    root.renamePinKey = ""
+    root.renameText = ""
+    root.renameInitial = ""
+    root.renameDefault = ""
+    root.renameSelectAll = false
+    if (root.displayRebuildDeferred && root.opened) root.rebuildDisplay()
+    if (refocus !== false && root.opened && !root.actionsOpen && !root.externalBusy)
+      keyCatcher.forceActiveFocus()
+  }
+
+  // Renaming never changes the payload; an empty name restores the default title.
+  function commitRename(text) {
+    if (!root.renaming) return
+    var index = root.renamePinIndex
+    var initial = root.renameInitial
+    var defaultTitle = root.renameDefault
+    root.cancelRename(true)
+    var pin = root.pins[index]
+    if (!pin) return
+    var name = ClipboardHistory.normalizePinName(text)
+    if (name === initial) return
+    // Text equal to the default title stores no custom name.
+    if (name === defaultTitle) name = ""
+    if (name === String(pin.name || "")) return
+    var renamed = ClipboardHistory.renamePin(root.pins, index, name)
+    if (renamed.status === "ok") root.writePins(renamed.pins, null, null)
+  }
+
+  Component.onCompleted: {
+    root.scheduleHistoryReload()
+    root.startPinsRead()
+  }
 
   ListModel { id: displayModel }
 
@@ -1249,8 +1782,19 @@ Item {
       id: job
       property var request
       property string phase
+      property var callback: null
+      property string input: ""
+      property int timeout: 0
+      property bool timedOut: false
       property bool requested: false
       property bool finished: false
+      // Pins jobs lead their own process group (ClipboardFiles.sh); a timed-out one
+      // is stopped as a group and completes only once the whole group is gone.
+      property bool groupJob: false
+      property bool stopping: false
+      // A pins job's random token, in its environment; stop-group signals the group
+      // only while a member carries it, so a reused group number is never touched.
+      property string token: ""
       property string output: ""
       property string errors: ""
 
@@ -1264,19 +1808,87 @@ Item {
           if (job.errors.length < 4096) job.errors += (data + "\n").slice(0, 4096 - job.errors.length)
         }
       }
-      function complete(exitCode) {
-        if (job.finished) return
-        job.finished = true
-        if (root.externalJob === job) root.externalJob = null
-        root.externalProcessFinished(job.request, job.phase, exitCode, job.output, job.errors)
-        job.destroy()
+      property var watchdog: null
+      stdinEnabled: job.input.length > 0
+      onStarted: {
+        job.armWatchdog()
+        if (job.input.length > 0) {
+          job.write(job.input)
+          // Closing stdin delivers end of file after the buffered data.
+          job.stdinEnabled = false
+        }
       }
-      onExited: function(exitCode, exitStatus) { job.complete(exitCode) }
-      onRunningChanged: if (!running && job.requested && !job.finished) {
+      // Armed when the job is requested, so a process that never reports starting
+      // is still timed out.
+      function armWatchdog() {
+        if (job.timeout <= 0 || job.watchdog || job.finished) return
+        job.watchdog = Qt.createQmlObject("import QtQuick; Timer { repeat: false }", job)
+        job.watchdog.interval = job.timeout
+        job.watchdog.triggered.connect(job.expire)
+        job.watchdog.start()
+      }
+      onRequestedChanged: if (job.requested) job.armWatchdog()
+      function expire() {
+        if (job.finished) return
+        job.timedOut = true
+        var group = Number(job.processId)
+        if (job.groupJob && job.running && group > 1 && job.token) {
+          job.stopping = true
+          root.runWorkerJob("stop-group", [String(group), job.token], "", function() {
+            job.stopping = false
+            // stop-group returns once the group is gone, or fails or times out. The
+            // job reports a timeout either way, without waiting for an exit event a
+            // worker stuck in uninterruptible sleep would never deliver.
+            if (job.running) job.signal(9)
+            Qt.callLater(function() {
+              if (job && !job.finished) job.complete(-1)
+            })
+          }, 10000)
+          return
+        }
+        if (job.running) job.signal(9)
         Qt.callLater(function() {
           if (job && !job.finished) job.complete(-1)
         })
       }
+      function complete(exitCode) {
+        if (job.finished) return
+        job.finished = true
+        if (job.watchdog) job.watchdog.stop()
+        if (root.externalJob === job) root.externalJob = null
+        if (job.timedOut) job.errors = "Timed out after " + Math.round(job.timeout / 1000) + " seconds"
+        if (job.callback) job.callback(job.timedOut ? -1 : exitCode, job.output, job.errors)
+        else root.externalProcessFinished(job.request, job.phase, exitCode, job.output, job.errors)
+        job.destroy()
+      }
+      onExited: function(exitCode, exitStatus) { if (!job.stopping) job.complete(exitCode) }
+      onRunningChanged: if (!running && job.requested && !job.finished && !job.stopping) {
+        Qt.callLater(function() {
+          if (job && !job.finished) job.complete(-1)
+        })
+      }
+    }
+  }
+
+  Process {
+    id: pinsReadProcess
+    command: []
+    stdout: StdioCollector {
+      id: pinsReadOutput
+      waitForEnd: true
+    }
+    onExited: function(exitCode, exitStatus) { root.finishPinsRead(exitCode) }
+  }
+
+  Timer {
+    id: pinsReadWatchdog
+    interval: 5000
+    repeat: false
+    onTriggered: {
+      if (!root.pinsReadInFlight) return
+      root.pinsReadTimedOut = true
+      if (pinsReadProcess.running) pinsReadProcess.signal(9)
+      else root.finishPinsRead(-1)
     }
   }
 
@@ -1361,6 +1973,15 @@ Item {
           var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
           var shift = (event.modifiers & Qt.ShiftModifier) !== 0
 
+          // While renaming, every key belongs to the name field. Escape still ends
+          // the rename if the field has gone, so the overlay can never lock up.
+          if (root.renaming) {
+            if (event.key === Qt.Key_Escape) root.cancelRename(true)
+            else if (root.renameField) root.renameField.forceActiveFocus()
+            else root.cancelRename(true)
+            event.accepted = true
+            return
+          }
           if (root.actionsOpen) {
             actionsSearch.forceActiveFocus()
             event.accepted = true
@@ -1409,12 +2030,19 @@ Item {
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_R) {
             root.scheduleHistoryReload()
+            root.startPinsRead()
             event.accepted = true
           } else if (ctrl && event.key >= Qt.Key_1 && event.key <= Qt.Key_5) {
             root.setTypeFilter(root.typeFilters[event.key - Qt.Key_1])
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_T) {
             root.cycleTypeFilter(shift ? -1 : 1)
+            event.accepted = true
+          } else if (ctrl && event.key === Qt.Key_P) {
+            root.togglePinAt(root.selectedIndex, false)
+            event.accepted = true
+          } else if (event.key === Qt.Key_F2) {
+            root.startRename()
             event.accepted = true
           } else if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
@@ -1458,7 +2086,9 @@ Item {
           anchors.fill: parent
           opened: root.clearConfirmOpen
           z: 10
-          message: "Delete entire clipboard history?"
+          message: root.confirmKind === "unpin"
+            ? "Delete this pinned entry? It is unpinned and removed from clipboard history."
+            : ClipboardHistory.clearHistoryMessage(root.pins.length)
           confirmText: "Delete"
           background: root.background
           foreground: root.foreground
@@ -1468,7 +2098,7 @@ Item {
           fontFamily: root.fontFamily
           cornerRadius: root.innerRadius
           onCanceled: root.cancelClearHistory()
-          onConfirmed: root.confirmClearHistory()
+          onConfirmed: root.confirmDialogAccepted()
         }
       }
 
@@ -1582,7 +2212,9 @@ Item {
                 width: parent.width
                 height: root.countHeaderHeight
                 leftPadding: Style.space(4)
-                text: root.historyStatus === "ok" ? ClipboardHistory.entryCountLabel(displayModel.count, root.matchCount) : ""
+                text: root.historyStatus === "ok" || displayModel.count > 0
+                  ? ClipboardHistory.entryCountLabel(displayModel.count, root.matchCount)
+                  : ""
                 textFormat: Text.PlainText
                 color: root.foreground
                 opacity: 0.5
@@ -1601,20 +2233,56 @@ Item {
                 clip: true
                 spacing: Style.space(4)
                 boundsBehavior: Flickable.StopAtBounds
+                keyNavigationEnabled: false
+                interactive: !root.renaming
+                // No off-screen delegates: rebuilding the model (clear + append) with the
+                // default cache buffer leaves a pending incubation that Qt cancels with a
+                // stale index ("DelegateModel::cancel: index out range") and that stops
+                // cache pre-creation. The list holds at most ~110 simple rows.
+                cacheBuffer: 0
+
+                // Captions appear only when a pin matches; without pins every row's section is
+                // empty and its caption has no height. The section property itself never
+                // changes: switching it on a populated ListView crashes Qt 6.12.
+                section.property: "section"
+                section.criteria: ViewSection.FullString
+                section.delegate: Text {
+                  required property string section
+                  width: resultList.width
+                  height: section === "" ? 0 : root.sectionHeaderHeight
+                  visible: section !== ""
+                  leftPadding: Style.space(4)
+                  text: section === "" ? ""
+                    : ClipboardHistory.sectionCaption(section, section === "pinned" ? root.pinnedMatchCount : root.recentMatchCount)
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  opacity: 0.5
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.letterSpacing: root.captionLetterSpacing
+                  elide: Text.ElideRight
+                  verticalAlignment: Text.AlignVCenter
+                }
 
                 delegate: Rectangle {
                   id: row
                   required property int index
                   required property string entryType
                   required property string previewText
+                  required property string title
                   required property string subtitle
                   required property string fullText
                   required property string previewImage
                   required property color swatchColor
                   required property string colorHex
+                  required property bool pinned
+                  required property int pinIndex
 
                   readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
                   readonly property color contentColor: hasCursor ? root.selectedText : root.foreground
+                  readonly property bool renamingRow: row.pinned && root.renaming && row.pinIndex === root.renamePinIndex
+                  readonly property bool pinHover: !row.pinned && row.entryType !== "oversized" && !root.renaming
+                    && (rowMouse.containsMouse || pinMouse.containsMouse)
 
                   width: ListView.view.width
                   height: root.rowHeight
@@ -1622,6 +2290,9 @@ Item {
                   color: hasCursor ? root.selectedBackground : "transparent"
 
                   Row {
+                    // Above the row's paste area so the rename field receives its own clicks;
+                    // nothing else in the row accepts pointer events.
+                    z: 1
                     anchors.fill: parent
                     anchors.leftMargin: Style.space(10)
                     anchors.rightMargin: Style.space(14)
@@ -1703,18 +2374,85 @@ Item {
 
                     Column {
                       anchors.verticalCenter: parent.verticalCenter
-                      width: Math.max(0, parent.width - avatar.width - ordinal.width - parent.spacing * 2)
+                      width: Math.max(0, parent.width - avatar.width - trailing.width - parent.spacing * 2)
                       spacing: Style.space(3)
 
-                      Text {
+                      Item {
                         width: parent.width
-                        text: row.previewText
-                        color: row.contentColor
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.title
-                        elide: Text.ElideRight
-                        wrapMode: Text.NoWrap
-                        textFormat: Text.PlainText
+                        height: titleText.implicitHeight
+
+                        Text {
+                          id: titleText
+                          width: parent.width
+                          visible: !row.renamingRow
+                          text: row.title
+                          color: row.contentColor
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.title
+                          elide: Text.ElideRight
+                          wrapMode: Text.NoWrap
+                          textFormat: Text.PlainText
+                        }
+
+                        // Inline pin name: prefilled and selected; Enter saves, Escape cancels.
+                        Loader {
+                          anchors.fill: parent
+                          anchors.leftMargin: -Style.space(5)
+                          anchors.topMargin: -Style.space(2)
+                          anchors.bottomMargin: -Style.space(2)
+                          active: row.renamingRow
+                          sourceComponent: Rectangle {
+                            color: Util.alpha(row.contentColor, 0.12)
+                            radius: Math.min(height / 2, root.innerRadius)
+                            border.width: Style.normalBorderWidth
+                            border.color: Util.alpha(row.contentColor, 0.55)
+                            // Keys the field does not use stop here instead of reaching other handlers.
+                            Keys.onPressed: function(event) { event.accepted = true }
+
+                            TextInput {
+                              id: renameInput
+                              anchors.fill: parent
+                              anchors.leftMargin: Style.space(5)
+                              anchors.rightMargin: Style.space(5)
+                              verticalAlignment: TextInput.AlignVCenter
+                              color: row.contentColor
+                              selectionColor: Util.alpha(row.contentColor, 0.3)
+                              selectedTextColor: row.contentColor
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.title
+                              maximumLength: ClipboardHistory.maxPinNameLength
+                              clip: true
+                              selectByMouse: true
+                              activeFocusOnTab: false
+                              onTextEdited: root.renameText = text
+
+                              Keys.priority: Keys.BeforeItem
+                              Keys.onPressed: function(event) {
+                                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                  var value = renameInput.text
+                                  Qt.callLater(function() { root.commitRename(value) })
+                                  event.accepted = true
+                                } else if (event.key === Qt.Key_Escape) {
+                                  Qt.callLater(function() { root.cancelRename(true) })
+                                  event.accepted = true
+                                }
+                              }
+
+                              Component.onCompleted: {
+                                renameInput.text = root.renameText
+                                root.renameField = renameInput
+                                renameInput.forceActiveFocus()
+                                if (root.renameSelectAll) {
+                                  renameInput.selectAll()
+                                  root.renameSelectAll = false
+                                } else {
+                                  renameInput.cursorPosition = renameInput.length
+                                }
+                              }
+                              Component.onDestruction: if (root.renameField === renameInput) root.renameField = null
+                            }
+                          }
+                        }
                       }
 
                       Text {
@@ -1730,28 +2468,76 @@ Item {
                       }
                     }
 
-                    Text {
-                      id: ordinal
+                    // Pinned rows show a filled pin; history ordinals restart at 01 under RECENT.
+                    Item {
+                      id: trailing
                       anchors.verticalCenter: parent.verticalCenter
                       width: Math.ceil(ordinalMetrics.advanceWidth)
-                      text: (row.index < 9 ? "0" : "") + (row.index + 1)
-                      textFormat: Text.PlainText
-                      color: row.contentColor
-                      opacity: row.hasCursor ? 0.7 : 0.35
-                      font: ordinalMetrics.font
-                      horizontalAlignment: Text.AlignRight
+                      height: parent.height
+
+                      readonly property int ordinal: row.index - root.pinnedMatchCount + 1
+
+                      Text {
+                        anchors.fill: parent
+                        visible: !row.pinned && !row.pinHover
+                        text: (trailing.ordinal < 10 ? "0" : "") + trailing.ordinal
+                        textFormat: Text.PlainText
+                        color: row.contentColor
+                        opacity: row.hasCursor ? 0.7 : 0.35
+                        font: ordinalMetrics.font
+                        horizontalAlignment: Text.AlignRight
+                        verticalAlignment: Text.AlignVCenter
+                      }
+
+                      HugeIcon {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Style.font.title + Style.space(2)
+                        height: width
+                        visible: row.pinned || row.pinHover
+                        name: "pin"
+                        filled: row.pinned
+                        color: row.contentColor
+                        opacity: row.pinned
+                          ? (row.hasCursor || pinMouse.containsMouse ? 0.9 : 0.6)
+                          : (pinMouse.containsMouse ? 0.85 : 0.4)
+                      }
                     }
                   }
 
                   MouseArea {
+                    id: rowMouse
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onPositionChanged: function(mouse) { root.selectFromPointer(row.index, row, mouse) }
+                    onPositionChanged: function(mouse) { if (!root.renaming) root.selectFromPointer(row.index, row, mouse) }
                     onClicked: {
+                      // A click outside the rename field only ends the rename.
+                      if (root.renaming) {
+                        root.cancelRename(true)
+                        return
+                      }
                       root.cursorActive = true
                       root.selectedIndex = row.index
                       root.activateIndex(row.index)
+                    }
+                  }
+
+                  // Above the row: clicking the trailing pin pins or unpins instead of pasting.
+                  MouseArea {
+                    id: pinMouse
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: trailing.width + Style.space(14) + Style.space(6)
+                    z: 2
+                    // Oversized text cannot be pinned; its right side pastes like the rest of the row.
+                    enabled: row.pinned || row.entryType !== "oversized"
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (root.renaming) root.cancelRename(true)
+                      else root.togglePinAt(row.index, false)
                     }
                   }
                 }
@@ -1777,9 +2563,11 @@ Item {
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: previewPane.padding
-                text: previewPane.activeRow
-                  ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.matchCount)
-                  : ""
+                text: !previewPane.activeRow ? ""
+                  : previewPane.activeRow.pinned
+                    ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.pinnedMatchCount, true)
+                    : ClipboardHistory.previewCaption(previewPane.activeRow.entryType,
+                      root.selectedIndex - root.pinnedMatchCount + 1, root.recentMatchCount, false)
                 textFormat: Text.PlainText
                 color: root.foreground
                 opacity: 0.5
@@ -1889,10 +2677,11 @@ Item {
         Text {
           width: Math.max(0, parent.width - actionsButton.width - root.contentSpacing)
           height: root.footerHeight
-          text: root.historyError || "Ctrl+J/K move  ·  Ctrl+Space expand  ·  Ctrl+E edit  ·  Ctrl+1–5 filter  ·  Enter paste  ·  Shift+Enter copy"
+          text: root.historyError || root.pinsError
+            || "Ctrl+J/K move  ·  Ctrl+Space expand  ·  Ctrl+E edit  ·  Ctrl+1–5 filter  ·  Ctrl+P pin  ·  Enter paste  ·  Shift+Enter copy"
           textFormat: Text.PlainText
           color: root.foreground
-          opacity: root.historyError ? 0.9 : 0.5
+          opacity: root.historyError || root.pinsError ? 0.9 : 0.5
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
