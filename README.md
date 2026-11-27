@@ -104,6 +104,10 @@ fixed rules:
 - Only PNG files are kept: a valid PNG of at most 512×512 pixels as-is, or the
   best frame of an ICO file converted to PNG. Other formats count as no favicon.
 
+A favicon that is a single dark or light shape on transparency, such as GitHub's
+black octocat, gets a contrasting disc behind it when the theme would otherwise
+hide it. Colorful icons and icons with their own background stay as they are.
+
 Favicons are cached privately (directory 700, files 600) in
 `$XDG_CACHE_HOME/clipboard-plus/favicons/` (`~/.cache/clipboard-plus/favicons/`
 by default) for 30 days; a missing favicon is remembered for a day and a network

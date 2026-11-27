@@ -4,8 +4,9 @@
 
 Covers host eligibility and normalization, address refusal (mapped, NAT64, 6to4,
 Teredo, CGNAT, and mixed results), redirect rules, the deadline and its backstop,
-size limits, PNG/ICO validation and BMP-to-PNG transcoding, the JSON protocol, and
-cache permissions, TTLs, and pruning.
+size limits, PNG/ICO validation and BMP-to-PNG transcoding, the PNG decoder and tone
+classifier, the JSON protocol, and cache permissions, TTLs, pruning, and the
+version 1 to 2 record upgrade.
 
 No test contacts the internet. HOME and every XDG directory point into a scratch
 directory; requests go to a loopback TLS server with a throwaway test CA generated
@@ -351,10 +352,12 @@ def key(host):
     return hashlib.sha256(host.encode()).hexdigest()
 
 
-def write_record(directory, host, status, fetched, file=None, file_mode=0o600):
-    record = {"version": 1, "host": host, "status": status, "fetchedAt": fetched}
+def write_record(directory, host, status, fetched, file=None, file_mode=0o600, version=1, **extra):
+    """A cache record; version 1 by default, the layout older helpers wrote."""
+    record = {"version": version, "host": host, "status": status, "fetchedAt": fetched}
     if file:
         record["file"] = file
+    record.update(extra)
     path = os.path.join(directory, key(host) + ".json")
     with open(path, "w") as handle:
         json.dump(record, handle)
@@ -658,6 +661,319 @@ try:
     require(helper.favicon_png(many) is not None, "a 16-frame paletted ICO was refused")
     require(time.monotonic() - started < 1.0, "a 16-frame ICO took %.2f s" % (time.monotonic() - started))
 
+    # --- Tone: the PNG decoder ----------------------------------------------------
+    # An independent encoder: native-depth samples, every filter type, PLTE, tRNS.
+    def paeth_reference(a, b, c):
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    paeth_ties = {"a": 0, "b": 0}
+
+    def tone_png(width, height, color, depth, rows, filters=(0,), palette=None, trns=None,
+                 interlace=0, pad_bits=False):
+        channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+        bpp = max(1, (channels * depth + 7) // 8)
+        raw, previous = b"", None
+        for y, row in enumerate(rows):
+            if depth < 8:
+                bits = "".join(format(value, "0%db" % depth) for pixel in row for value in pixel)
+                bits += ("1" if pad_bits else "0") * (-len(bits) % 8)
+                line = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+            elif depth == 8:
+                line = bytes(value for pixel in row for value in pixel)
+            else:
+                line = b"".join(struct.pack(">H", value) for pixel in row for value in pixel)
+            previous = previous if previous is not None else bytes(len(line))
+            kind = filters[y % len(filters)]
+            out = bytearray()
+            for i, value in enumerate(line):
+                a = line[i - bpp] if i >= bpp else 0
+                b = previous[i]
+                c = previous[i - bpp] if i >= bpp else 0
+                if kind == 4:
+                    # The ties whose order changes the result: a over c, and b over c.
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    paeth_ties["a"] += pa == pc < pb and a != c
+                    paeth_ties["b"] += pb == pc < pa and b != c
+                predictor = (0, a, b, (a + b) // 2, paeth_reference(a, b, c), 0)[kind]
+                out.append((value - predictor) & 255)
+            raw += bytes((kind,)) + bytes(out)
+            previous = line
+        chunks = png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace))
+        if palette is not None:
+            chunks += png_chunk(b"PLTE", b"".join(bytes(entry) for entry in palette))
+        if trns is not None:
+            chunks += png_chunk(b"tRNS", trns)
+        return (helper.PNG_SIGNATURE + chunks + png_chunk(b"IDAT", zlib.compress(raw))
+                + png_chunk(b"IEND", b""))
+
+    def decoded(png):
+        result = helper.png_pixels(png, time.monotonic() + 10)
+        require(result is not None, "a valid PNG was not decoded")
+        return result
+
+    def expect_pixels(png, width, height, expected, label):
+        got = decoded(png)
+        require(got[:2] == (width, height), "%s: decoded size %r" % (label, got[:2]))
+        require(got[2] == bytes(expected), "%s: decoded pixels differ" % label)
+
+    import random
+    generator = random.Random(20261127)
+    all_filters = (0, 1, 2, 3, 4)
+
+    def sample_rows(width, height, channels, top):
+        # A small alphabet makes Paeth ties frequent.
+        alphabet = sorted({0, top, top // 2, top // 3, 1 if top else 0})
+        return [[tuple(generator.choice(alphabet) for _ in range(channels)) for _ in range(width)]
+                for _ in range(height)]
+
+    for width, height in ((13, 9), (1, 1), (512, 1)):
+        # Gray, every depth, with and without a colour key.
+        for depth in (1, 2, 4, 8, 16):
+            top = (1 << depth) - 1
+            rows = sample_rows(width, height, 1, top)
+            for color_key in (None, top // 2 if depth > 1 else 1):
+                trns = None if color_key is None else struct.pack(">H", color_key)
+                png = tone_png(width, height, 0, depth, rows, all_filters, trns=trns, pad_bits=True)
+                expected = bytearray()
+                for row in rows:
+                    for (value,) in row:
+                        level = value >> 8 if depth == 16 else value * (255 // top)
+                        expected += bytes((level, level, level, 0 if value == color_key else 255))
+                expect_pixels(png, width, height, expected, "gray %d-bit key %r %dx%d" % (depth, color_key, width, height))
+        # RGB 8/16 with and without a colour key; gray+alpha and RGBA 8/16.
+        for depth in (8, 16):
+            top = (1 << depth) - 1
+            rows = sample_rows(width, height, 3, top)
+            for color_key in (None, rows[0][0]):
+                trns = None if color_key is None else struct.pack(">HHH", *color_key)
+                png = tone_png(width, height, 2, depth, rows, all_filters, trns=trns)
+                shift = 8 if depth == 16 else 0
+                expected = b"".join(bytes([v >> shift for v in pixel] + [0 if pixel == color_key else 255])
+                                    for row in rows for pixel in row)
+                expect_pixels(png, width, height, expected, "RGB %d-bit key %r" % (depth, color_key))
+            rows = sample_rows(width, height, 2, top)
+            expected = b"".join(bytes((g >> shift, g >> shift, g >> shift, a >> shift)) for row in rows for g, a in row)
+            expect_pixels(tone_png(width, height, 4, depth, rows, all_filters), width, height, expected,
+                          "gray+alpha %d-bit" % depth)
+            rows = sample_rows(width, height, 4, top)
+            expected = b"".join(bytes(v >> shift for v in pixel) for row in rows for pixel in row)
+            expect_pixels(tone_png(width, height, 6, depth, rows, all_filters), width, height, expected,
+                          "RGBA %d-bit" % depth)
+        # Indexed, every depth, PLTE plus a tRNS shorter than the palette.
+        for depth in (1, 2, 4, 8):
+            entries = min(1 << depth, 5)
+            palette = [(generator.randrange(256), generator.randrange(256), generator.randrange(256))
+                       for _ in range(entries)]
+            trns = bytes((0, 128))[:entries - 1]
+            rows = [[(generator.randrange(entries),) for _ in range(width)] for _ in range(height)]
+            png = tone_png(width, height, 3, depth, rows, all_filters, palette=palette, trns=trns, pad_bits=True)
+            expected = b"".join(bytes(palette[index]) + bytes((trns[index] if index < len(trns) else 255,))
+                                for row in rows for (index,) in row)
+            expect_pixels(png, width, height, expected, "indexed %d-bit" % depth)
+    require(paeth_ties["a"] > 0 and paeth_ties["b"] > 0, "the fixtures never exercised Paeth ties: %r" % paeth_ties)
+
+    # Indexed images: an index past the palette, no PLTE, PLTE after IDAT, tRNS
+    # longer than the palette. RGBA with tRNS, an unknown critical chunk, IDAT split
+    # by another chunk, bad CRCs, and unknown filter types are refused too.
+    indexed = tone_png(3, 1, 3, 8, [[(0,), (1,), (2,)]], palette=[(1, 2, 3)] * 2)
+    require(helper.png_pixels(indexed, time.monotonic() + 10) is None, "an index past the palette was decoded")
+    body_rows = [[(0, 0, 0, 255)] * 4] * 4
+    plain = tone_png(4, 4, 6, 8, body_rows)
+    ihdr_end = 33
+    idat_start = plain.index(b"IDAT") - 4
+    idat_chunk = plain[idat_start:plain.index(b"IEND") - 4]
+    for broken, label in [
+        (tone_png(2, 1, 3, 8, [[(0,), (0,)]]), "indexed without PLTE"),
+        (tone_png(2, 1, 3, 8, [[(0,), (0,)]], palette=[(1, 2, 3)], trns=b"\0\0"), "tRNS longer than PLTE"),
+        (tone_png(2, 1, 6, 8, [[(0, 0, 0, 0)] * 2], trns=b"\0\0"), "tRNS on RGBA"),
+        (plain[:ihdr_end] + png_chunk(b"ZZZZ", b"x") + plain[ihdr_end:], "unknown critical chunk"),
+        (plain[:idat_start] + png_chunk(b"IDAT", b"") + png_chunk(b"tEXt", b"a\0b") + plain[idat_start:],
+         "IDAT split by another chunk"),
+        (plain[:idat_start] + idat_chunk + png_chunk(b"PLTE", b"\0\0\0") + plain[idat_start + len(idat_chunk):],
+         "PLTE after IDAT"),
+        (plain[:-1], "truncated IEND"),
+        (plain[:idat_start] + plain[idat_start + len(idat_chunk):], "no IDAT"),
+        (tone_png(4, 4, 6, 8, body_rows, filters=(5,)), "filter type 5"),
+    ]:
+        require(helper.png_tone(broken) == "", "%s did not fail open" % label)
+        require(helper.png_pixels(broken, time.monotonic() + 10) is None, "%s was decoded" % label)
+    bad_crc = bytearray(plain)
+    bad_crc[idat_start + 8] ^= 0xff
+    require(helper.png_pixels(bytes(bad_crc), time.monotonic() + 10) is None, "an IDAT with a bad CRC was decoded")
+    # Unknown ancillary chunks are skipped, CRC and all.
+    ancillary = plain[:ihdr_end] + png_chunk(b"zzPd", b"\0" * 64)[:-1] + b"\0" + plain[ihdr_end:]
+    require(decoded(ancillary)[2] == bytes((0, 0, 0, 255)) * 16, "an unknown ancillary chunk broke decoding")
+
+    def adler_stream(chunks):
+        compressor = zlib.compressobj(9)
+        return b"".join(compressor.compress(chunk) for chunk in chunks) + compressor.flush()
+
+    def png_with_idat(width, height, color, depth, idat, interlace=0):
+        return (helper.PNG_SIGNATURE + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace))
+                + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b""))
+
+    exact = b"".join(b"\0" + bytes(16) for _ in range(4))
+    # Colour type and depth pairs PNG does not define.
+    for color, depth in ((6, 4), (2, 1), (4, 2), (3, 16), (1, 8), (0, 3)):
+        require(helper.png_pixels(png_with_idat(4, 4, color, depth, zlib.compress(exact)), time.monotonic() + 10) is None,
+                "colour type %d at %d bits was decoded" % (color, depth))
+
+    # A zlib bomb is capped at the expected size, quickly.
+    bomb = png_with_idat(512, 512, 6, 8, adler_stream([bytes(1 << 20)] * 64))
+    require(len(bomb) < helper.MAX_BODY and helper.png_size(bomb) == (512, 512), "the bomb fixture is not a stored-size PNG")
+    started = time.monotonic()
+    require(helper.png_tone(bomb) == "", "a zlib bomb produced a tone")
+    require(time.monotonic() - started < 0.2, "a zlib bomb took %.2f s" % (time.monotonic() - started))
+    # Too little data, trailing data inside the stream, and a corrupt stream.
+    require(decoded(png_with_idat(4, 4, 6, 8, zlib.compress(exact))) is not None, "an exact IDAT was refused")
+    for idat, label in [(zlib.compress(exact[:-1]), "short"), (zlib.compress(exact + b"\0"), "long"),
+                        (zlib.compress(exact)[:-4], "unterminated"),
+                        (zlib.compress(exact)[:6] + b"\xff\xff" + zlib.compress(exact)[8:], "corrupt")]:
+        require(helper.png_tone(png_with_idat(4, 4, 6, 8, idat)) == "", "a %s IDAT produced a tone" % label)
+    # Adam7 is not decoded: tone "", the image is still usable.
+    adam7 = png_with_idat(4, 4, 6, 8, zlib.compress(exact), interlace=1)
+    require(helper.favicon_png(adam7) == adam7 and helper.png_tone(adam7) == "", "Adam7 was not stored with tone \"\"")
+
+    # A 512x512 RGBA Paeth image decodes well inside the budget; a budget that runs
+    # out (before or during the decode) gives up.
+    worst_raw = b"".join(b"\x04" + bytes(generator.getrandbits(8) for _ in range(512 * 4)) for _ in range(512))
+    worst = png_with_idat(512, 512, 6, 8, zlib.compress(worst_raw))
+    started = time.monotonic()
+    require(helper.png_pixels(worst, started + helper.TONE_BUDGET_SECONDS) is not None,
+            "a 512x512 Paeth image ran out of budget")
+    paeth_seconds = time.monotonic() - started
+    require(paeth_seconds < 0.8 * helper.TONE_BUDGET_SECONDS, "a 512x512 Paeth decode took %.3f s" % paeth_seconds)
+    print("note: 512x512 RGBA Paeth decode took %.3f s (budget %.1f s)" % (paeth_seconds, helper.TONE_BUDGET_SECONDS))
+    require(helper.png_pixels(worst, time.monotonic() - 1) is None, "an exhausted budget still decoded")
+    started = time.monotonic()
+    require(helper.png_pixels(worst, started + 0.03) is None, "a budget ending mid-decode was ignored")
+    require(time.monotonic() - started < 0.15, "a budget ending mid-decode was not checked often enough")
+    nearly = helper.Deadline(helper.TONE_MARGIN_SECONDS)
+    require(helper.png_tone(make_png(4, 4), nearly) == "" and helper.tone_end(nearly) is None,
+            "tone analysis ran into the backstop margin")
+
+    # --- Tone: the classifier -------------------------------------------------------
+    def canvas(side=32):
+        return [[(0, 0, 0, 0)] * side for _ in range(side)]
+
+    def coverage(inside, x, y):
+        # 4x4 supersampling gives anti-aliased edges.
+        hits = sum(inside(x + (i + 0.5) / 4, y + (j + 0.5) / 4) for i in range(4) for j in range(4))
+        return hits / 16.0
+
+    def paint(image, inside, color, alpha=255):
+        side = len(image)
+        for y in range(side):
+            for x in range(side):
+                amount = coverage(inside, x, y)
+                if amount:
+                    image[y][x] = tuple(color) + (round(alpha * amount),)
+        return image
+
+    def disc(cx, cy, radius):
+        return lambda x, y: (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
+
+    def rounded(side, radius, inset=0):
+        low, high = inset, side - inset
+
+        def inside(x, y):
+            if not (low <= x <= high and low <= y <= high):
+                return False
+            nx = min(max(x, low + radius), high - radius)
+            ny = min(max(y, low + radius), high - radius)
+            return (x - nx) ** 2 + (y - ny) ** 2 <= radius ** 2
+        return inside
+
+    def rect(x0, y0, x1, y1):
+        return lambda x, y: x0 <= x < x1 and y0 <= y < y1
+
+    def hex_color(text):
+        return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+
+    def classify(image):
+        side = len(image)
+        png = tone_png(side, side, 6, 8, image, all_filters)
+        return helper.png_tone(png)
+
+    def octocat_like(color=(0, 0, 0)):
+        # A dark disc with a light-free cut-out (head, ears, tail) like GitHub's mark.
+        image = paint(canvas(), disc(16, 16, 15.5), color)
+        cut = [disc(16, 15, 7), rect(9, 7, 12, 12), rect(20, 7, 23, 12), rect(13, 20, 19, 30)]
+        for y in range(32):
+            for x in range(32):
+                if any(coverage(shape, x, y) > 0.5 for shape in cut):
+                    image[y][x] = (0, 0, 0, 0)
+        return image
+
+    silhouette = disc(16, 16, 11)
+    cases = [
+        ("GitHub-like dark cut-out", octocat_like(), "dark"),
+        ("#0d1b3e silhouette", paint(canvas(), silhouette, hex_color("0d1b3e")), "dark"),
+        ("#000080 silhouette", paint(canvas(), silhouette, hex_color("000080")), "dark"),
+        ("white silhouette", paint(canvas(), silhouette, (255, 255, 255)), "light"),
+        ("#cccccc silhouette", paint(canvas(), silhouette, hex_color("cccccc")), "light"),
+        ("#fff8c5 silhouette", paint(canvas(), silhouette, hex_color("fff8c5")), "light"),
+        ("#808080 silhouette", paint(canvas(), silhouette, (128, 128, 128)), ""),
+        ("#0000ff silhouette", paint(canvas(), silhouette, (0, 0, 255)), ""),
+        ("#f7df1e silhouette", paint(canvas(), silhouette, hex_color("f7df1e")), ""),
+        ("fully transparent", canvas(), ""),
+        ("alpha 90 dark silhouette", paint(canvas(), silhouette, (0, 0, 0), 90), "dark"),
+        ("alpha 90 light silhouette", paint(canvas(), silhouette, (255, 255, 255), 90), "light"),
+    ]
+    multicolor = canvas()
+    for color, area in (((234, 67, 53), rect(0, 0, 16, 16)), ((52, 168, 83), rect(16, 0, 32, 16)),
+                        ((66, 133, 244), rect(0, 16, 16, 32)), ((251, 188, 5), rect(16, 16, 32, 32))):
+        paint(multicolor, lambda x, y, area=area: area(x, y) and silhouette(x, y), color)
+    cases.append(("multicolor", multicolor, ""))
+    # A thin fringe of low alpha around a dark or light shape does not change it.
+    for color, tone in (((0, 0, 0), "dark"), ((255, 255, 255), "light")):
+        image = paint(canvas(), disc(16, 16, 12), color, 60)
+        paint(image, disc(16, 16, 11), color)
+        cases.append(("anti-aliased fringe %s" % tone, image, tone))
+    # Icons that carry their own contrast stay as they are.
+    opaque = [[(17, 17, 17, 255)] * 32 for _ in range(32)]
+    paint(opaque, rect(15, 6, 16, 26), (255, 255, 255))
+    paint(opaque, rect(6, 15, 26, 16), (255, 255, 255))
+    cases.append(("opaque dark square with a thin white glyph", opaque, ""))
+    plus = lambda x, y: rect(14, 6, 18, 26)(x, y) or rect(6, 14, 26, 18)(x, y)
+    thin = lambda x, y: rect(15, 6, 16, 26)(x, y) or rect(6, 15, 26, 16)(x, y)
+    for label, shape, glyph in [("dark rounded square", rounded(32, 6), plus),
+                                ("dark rounded square, thin glyph", rounded(32, 6), thin),
+                                ("black circle", disc(16, 16, 15.5), plus)]:
+        image = paint(canvas(), shape, (12, 12, 14))
+        paint(image, glyph, (255, 255, 255))
+        cases.append((label + " with a white glyph", image, ""))
+    image = paint(canvas(), rounded(32, 8), (255, 255, 255))
+    paint(image, plus, (0, 0, 0))
+    cases.append(("white rounded square with a black glyph", image, ""))
+    cases.append(("opaque white square", [[(255, 255, 255, 255)] * 32 for _ in range(32)], ""))
+    for label, image, tone in cases:
+        require(classify(image) == tone, "%s was classified %r, expected %r" % (label, classify(image), tone))
+    # A 512-pixel icon is sampled every 4 pixels on its real pixels, not a blurred
+    # downscale: a 24-pixel light stripe inside a large dark mark still counts.
+    big_side = 512
+    big = [[(0, 0, 0, 0)] * big_side for _ in range(big_side)]
+    for y in range(40, 472):
+        for x in range(40, 472):
+            big[y][x] = (0, 0, 0, 255) if not 240 <= x < 264 else (255, 255, 255, 255)
+    require(helper.rgba_tone(big_side, big_side, b"".join(bytes(p) for row in big for p in row)) == "",
+            "a light stroke inside a large dark mark was missed")
+
+    # ICO bitmaps reuse the RGBA they were decoded to.
+    for color, tone in (((0, 0, 0), "dark"), ((255, 255, 255), "light")):
+        shape = disc(8, 8, 6)
+        frame = make_bmp(16, 32, lambda x, y: tuple(color) + (255,) if shape(x + 0.5, y + 0.5) else (0, 0, 0, 0))
+        image, pixels = helper.favicon_image(make_ico([(16, 16, 32, frame)]))
+        require(pixels is not None and helper.image_tone(image, pixels) == tone and helper.png_tone(image) == tone,
+                "a %s ICO bitmap was not classified %s" % (tone, tone))
+    require(helper.favicon_image(make_ico([(16, 16, 32, PNG_16)])) == (PNG_16, None),
+            "an ICO PNG frame carried decoded pixels")
+
     # --- Requests against the loopback TLS server ----------------------------------
     ca, certificate, server_key = make_certificates()
     server = FixtureServer(certificate, server_key)
@@ -892,7 +1208,9 @@ try:
     server.reset({(HOST, "/favicon.ico"): response(200, PNG_32)})
     status, output = run_main(HOST.upper() + ".\n")
     name = "%s-%s.png" % (key(HOST), hashlib.sha256(PNG_32).hexdigest()[:16])
-    require((status, output) == (0, '{"status": "ok", "file": "%s"}\n' % name), "the ok line was wrong: %r" % output)
+    # PNG_32 is an opaque gradient square, so its tone is "".
+    ok_line = '{"status": "ok", "file": "%s", "tone": ""}\n' % name
+    require((status, output) == (0, ok_line), "the ok line was wrong: %r" % output)
 
     # The real command line, with an isolated environment, for inputs that can never
     # reach the network.
@@ -922,20 +1240,21 @@ try:
         require(handle.read() == PNG_32, "the cached image differs from the fetched PNG")
     with open(os.path.join(directory, key(HOST) + ".json")) as handle:
         record = json.load(handle)
-    require(record["host"] == HOST and record["status"] == "ok" and record["file"] == name
+    require(record["version"] == 2 and record["host"] == HOST and record["status"] == "ok"
+            and record["file"] == name and record["tone"] == ""
             and abs(record["fetchedAt"] - time.time()) < 60, "the cache record is wrong: %r" % record)
 
     # A fresh entry answers without the network, from the command line as well.
     saved_lookup, saved_connect = helper.lookup, helper.connect
     helper.lookup = helper.connect = network_forbidden
-    require(run_main(HOST + "\n") == (0, '{"status": "ok", "file": "%s"}\n' % name), "a cache hit was not served")
+    require(run_main(HOST + "\n") == (0, ok_line), "a cache hit was not served")
     helper.lookup, helper.connect = saved_lookup, saved_connect
     if subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode == 0:
         # Without a network namespace's interfaces, a miss could only fail; the hit must still answer ok.
         result = subprocess.run(["unshare", "-rn", interpreter, "-I", "-S", "-B", HELPER_PATH, "fetch"],
                                 input=(HOST + "\n").encode(), capture_output=True, timeout=10,
                                 env=dict(environment, HOME=HOME, XDG_CACHE_HOME=ISOLATED["XDG_CACHE_HOME"]))
-        require(result.stdout == ('{"status": "ok", "file": "%s"}\n' % name).encode(),
+        require(result.stdout == ok_line.encode(),
                 "the CLI did not serve a cache hit offline: %r" % (result,))
     else:
         print("note: unshare -rn is unavailable; the offline CLI cache-hit check was skipped")
@@ -952,6 +1271,19 @@ try:
                          (-helper.FUTURE_SKEW - 10, True)]:
         write_record(directory, HOST, "ok", now - age, name)
         require(answer(HOST, now) == ("ok", network), "ok record aged %d s: wrong network use" % age)
+    # Tone analysis that fails never turns a fetched icon into none or retry.
+    saved_rgba = helper.rgba_tone
+
+    def failing_tone(*arguments, **keywords):
+        raise RuntimeError("tone analysis failed")
+
+    write_record(directory, HOST, "ok", now - helper.SUCCESS_TTL, name)
+    helper.rgba_tone = failing_tone
+    try:
+        require(helper.run(HOST, now) == {"status": "ok", "file": name, "tone": ""},
+                "a failed tone analysis lost a fetched icon")
+    finally:
+        helper.rgba_tone = saved_rgba
     server.reset({(HOST, "/favicon.ico"): response(404)})
     for status, ttl in (("none", helper.NONE_TTL), ("retry", helper.RETRY_TTL)):
         write_record(directory, HOST, status, now - ttl + 1)
@@ -1011,6 +1343,135 @@ try:
     require(helper.cache_base() == HOME + "/.cache", "a relative XDG_CACHE_HOME was not ignored")
     os.environ["XDG_CACHE_HOME"] = ISOLATED["XDG_CACHE_HOME"]
 
+    # Version 2 records carry the tone. Version 1 records, written before tones,
+    # are upgraded in place when read: no network, the original fetchedAt kept.
+    os.environ["XDG_CACHE_HOME"] = ISOLATED["XDG_CACHE_HOME"]
+    directory = cache_directory()
+    dark_png = tone_png(32, 32, 6, 8, octocat_like(), all_filters)
+    require(helper.png_tone(dark_png) == "dark", "the dark fixture is not dark")
+    upgrade = "upgrade.favicon-fixture.com"
+    dark_name = "%s-%s.png" % (key(upgrade), hashlib.sha256(dark_png).hexdigest()[:16])
+    dark_path = os.path.join(directory, dark_name)
+    with open(dark_path, "wb") as handle:
+        handle.write(dark_png)
+    os.chmod(dark_path, 0o600)
+    upgrade_record = os.path.join(directory, key(upgrade) + ".json")
+    fetched = int(now) - 1234
+    upgraded = {"version": 2, "host": upgrade, "status": "ok", "fetchedAt": fetched, "file": dark_name, "tone": "dark"}
+
+    def read_json(path):
+        with open(path) as handle:
+            return json.load(handle)
+
+    saved_lookup, saved_connect, saved_tone, saved_write = helper.lookup, helper.connect, helper.png_tone, helper.write_private
+    helper.lookup = helper.connect = network_forbidden
+    try:
+        write_record(directory, upgrade, "ok", fetched, dark_name)
+        dark_result = {"status": "ok", "file": dark_name, "tone": "dark"}
+        require(helper.run(upgrade, now) == dark_result, "a version 1 record was not served with its tone")
+        require(read_json(upgrade_record) == upgraded, "the version 1 record was not upgraded: %r" % read_json(upgrade_record))
+        require(mode(upgrade_record) == 0o600, "the upgraded record is not private")
+
+        def forbidden_tone(*arguments, **keywords):
+            raise AssertionError("a version 2 record was decoded again")
+
+        helper.png_tone = forbidden_tone
+        require(helper.run(upgrade, now) == dark_result, "an upgraded record was not served")
+        require(run_main(upgrade + "\n") == (0, '{"status": "ok", "file": "%s", "tone": "dark"}\n' % dark_name),
+                "the upgraded record's line was wrong")
+        helper.png_tone = saved_tone
+
+        # A read-only or full disk still serves the hit; the record stays version 1.
+        def failing_write(*arguments, **keywords):
+            raise OSError(28, "No space left on device")
+
+        write_record(directory, upgrade, "ok", fetched, dark_name)
+        helper.write_private = failing_write
+        require(helper.run(upgrade, now) == dark_result, "a failed upgrade lost the cache hit")
+        helper.write_private = saved_write
+        require(read_json(upgrade_record)["version"] == 1, "a failed upgrade changed the record")
+        # Version 1 none and retry records are served as they are.
+        for status in ("none", "retry"):
+            write_record(directory, upgrade, status, int(now) - 100)
+            require(helper.run(upgrade, now) == {"status": status}, "a version 1 %s record was not served" % status)
+            require(read_json(upgrade_record)["version"] == 1, "a version 1 %s record was rewritten" % status)
+
+        # Tone analysis that fails still serves a version 1 hit, with no tone.
+        saved_rgba = helper.rgba_tone
+
+        def failing_tone(*arguments, **keywords):
+            raise RuntimeError("tone analysis failed")
+
+        write_record(directory, upgrade, "ok", fetched, dark_name)
+        helper.rgba_tone = failing_tone
+        try:
+            require(helper.run(upgrade, now) == dict(dark_result, tone=""), "a failed tone analysis lost the cache hit")
+        finally:
+            helper.rgba_tone = saved_rgba
+        require(read_json(upgrade_record) == dict(upgraded, tone=""), "a failed tone analysis wrote a wrong record")
+
+        # store() works the tone out unless the caller already knows it.
+        fd = helper.open_cache()
+        try:
+            require(helper.store(fd, upgrade, "ok", dark_png, now) == dark_result, "store() did not compute the tone")
+            require(read_json(upgrade_record) == dict(upgraded, fetchedAt=int(now)), "store() wrote a wrong record")
+            require(helper.store(fd, upgrade, "ok", dark_png, now, "light")["tone"] == "light",
+                    "store() ignored the caller's tone")
+            require(helper.store(fd, upgrade, "none", None, now) == {"status": "none"}, "a none store was wrong")
+            require(read_json(upgrade_record) == {"version": 2, "host": upgrade, "status": "none", "fetchedAt": int(now)},
+                    "a none record carried a tone or file")
+        finally:
+            os.close(fd)
+    finally:
+        helper.lookup, helper.connect = saved_lookup, saved_connect
+        helper.png_tone, helper.write_private = saved_tone, saved_write
+
+    # Record shapes: tone only on ok, and only "", "dark", or "light".
+    base_ok = {"host": upgrade, "status": "ok", "fetchedAt": fetched, "file": dark_name}
+    base_none = {"host": upgrade, "status": "none", "fetchedAt": fetched}
+    for record, accepted in [
+        (dict(base_ok, version=1), True), (dict(base_none, version=1), True),
+        (dict(base_ok, version=2, tone=""), True), (dict(base_ok, version=2, tone="dark"), True),
+        (dict(base_ok, version=2, tone="light"), True), (dict(base_none, version=2), True),
+        (dict(base_none, version=2, status="retry"), True),
+        (dict(base_ok, version=2), False), (dict(base_ok, version=2, tone="blue"), False),
+        (dict(base_ok, version=2, tone=None), False), (dict(base_ok, version=2, tone=1), False),
+        (dict(base_none, version=2, tone=""), False), (dict(base_none, version=2, status="retry", tone="dark"), False),
+        (dict(base_ok, version=1, tone="dark"), False), (dict(base_ok, version=3, tone=""), False),
+        (dict(base_ok, version=True), False),
+    ]:
+        require((helper.parse_record(json.dumps(record).encode()) is not None) == accepted,
+                "record %r was %s" % (record, "refused" if accepted else "accepted"))
+
+    # Pruning keeps version 1 records (and their images) rather than deleting them
+    # as malformed.
+    legacy_ok, legacy_none = "legacy-ok.favicon-fixture.com", "legacy-none.favicon-fixture.com"
+    legacy_name = "%s-%s.png" % (key(legacy_ok), hashlib.sha256(PNG_16).hexdigest()[:16])
+    with open(os.path.join(directory, legacy_name), "wb") as handle:
+        handle.write(PNG_16)
+    os.chmod(os.path.join(directory, legacy_name), 0o600)
+    write_record(directory, legacy_ok, "ok", now - 10, legacy_name)
+    write_record(directory, legacy_none, "none", now - 10)
+    fd = helper.open_cache()
+    try:
+        helper.prune(fd, now)
+    finally:
+        os.close(fd)
+    for entry in (key(legacy_ok) + ".json", key(legacy_none) + ".json", legacy_name):
+        require(os.path.exists(os.path.join(directory, entry)), "pruning removed version 1 entry %s" % entry)
+
+    # A dark ICO bitmap fetched end to end answers with its tone.
+    bitmap_host = "bitmap.favicon-fixture.com"
+    lookups.table[bitmap_host] = ["127.0.0.1"]
+    dark_frame = make_bmp(16, 32, lambda x, y: (0, 0, 0, 255) if (x - 7.5) ** 2 + (y - 7.5) ** 2 <= 36 else (0, 0, 0, 0))
+    dark_ico = make_ico([(16, 16, 32, dark_frame)])
+    bitmap_name = "%s-%s.png" % (key(bitmap_host), hashlib.sha256(helper.favicon_png(dark_ico)).hexdigest()[:16])
+    server.reset({(bitmap_host, "/favicon.ico"): response(200, dark_ico)})
+    require(run_main(bitmap_host + "\n") == (0, '{"status": "ok", "file": "%s", "tone": "dark"}\n' % bitmap_name),
+            "a fetched dark bitmap did not answer with its tone")
+    require(read_json(os.path.join(directory, key(bitmap_host) + ".json"))["tone"] == "dark",
+            "a fetched dark bitmap's record has no tone")
+
     # Pruning: at most 500 hosts and 10 MiB, oldest fetchedAt first, plus stale temporaries.
     shutil.rmtree(directory)
     os.mkdir(directory, 0o700)
@@ -1052,7 +1513,7 @@ try:
     for _, image in images:
         os.utime(os.path.join(directory, image), (now - 3600, now - 3600))
     server.reset({(HOST, "/favicon.ico"): response(200, PNG_32)})
-    require(helper.run(HOST, now) == {"status": "ok", "file": name}, "a fetch during pruning failed")
+    require(helper.run(HOST, now) == {"status": "ok", "file": name, "tone": ""}, "a fetch during pruning failed")
     entries = set(os.listdir(directory))
     total = sum(os.path.getsize(os.path.join(directory, entry)) for entry in entries
                 if helper.RECORD_NAME.match(entry) or helper.IMAGE_NAME.match(entry))
@@ -1086,11 +1547,12 @@ try:
         require(helper.run(HOST, now - helper.SUCCESS_TTL - 10)["status"] == "ok", "seeding the disk cache failed")
         image_path = os.path.join(directory, name)
         os.utime(image_path, (now - helper.SUCCESS_TTL, now - helper.SUCCESS_TTL))
-        require(helper.run(HOST, now) == {"status": "ok", "file": name}, "the 30-day refresh failed")
+        require(helper.run(HOST, now) == {"status": "ok", "file": name, "tone": ""}, "the 30-day refresh failed")
         require(os.path.exists(image_path), "a refreshed favicon's reused image was pruned (%s)" % disk_kind)
         with open(os.path.join(directory, key(HOST) + ".json")) as handle:
             require(json.load(handle)["fetchedAt"] == int(now), "the refreshed record is missing")
-        require(helper.run(HOST, now + 1) == {"status": "ok", "file": name}, "the refreshed entry is not a cache hit")
+        require(helper.run(HOST, now + 1) == {"status": "ok", "file": name, "tone": ""},
+                "the refreshed entry is not a cache hit")
 
         # A burst of fresh fetches never holds more than 10 MiB: images of records
         # evicted now go at once (no backdated times), while an image with no record

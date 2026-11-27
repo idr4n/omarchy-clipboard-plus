@@ -615,18 +615,101 @@ function validFaviconFile(name) {
   return typeof name === "string" && /^[0-9a-f]{64}-[0-9a-f]{16}\.png$/.test(name)
 }
 
-// The helper's one JSON line: ok with a valid basename, none, or retry. Anything
-// else, including a failed exit, counts as retry.
+// The helper's one JSON line: ok with a valid basename and tone, none, or retry.
+// A missing tone (an older helper) is ""; anything else, including an unknown tone
+// or a failed exit, counts as retry.
 function faviconResult(exitCode, output) {
-  var retry = { status: "retry", file: "" }
+  var retry = { status: "retry", file: "", tone: "" }
   var text = String(output || "")
   if (exitCode !== 0 || text.length > 512 || !/^[^\n]+\n$/.test(text)) return retry
   var value
   try { value = JSON.parse(text) } catch (e) { return retry }
   if (!value || typeof value !== "object" || Array.isArray(value)) return retry
-  if (value.status === "ok") return validFaviconFile(value.file) ? { status: "ok", file: value.file } : retry
-  if (value.status === "none") return { status: "none", file: "" }
+  if (value.status === "ok") {
+    var tone = value.tone === undefined ? "" : value.tone
+    if (!validFaviconFile(value.file) || (tone !== "" && tone !== "dark" && tone !== "light")) return retry
+    return { status: "ok", file: value.file, tone: tone }
+  }
+  if (value.status === "none") return { status: "none", file: "", tone: "" }
   return retry
+}
+
+// Favicon plates. A "dark" or "light" favicon (see ClipboardFavicon.py) sits on a
+// contrasting disc only when the surface under it would hide it. Colors are plain
+// { r, g, b, a } objects in 0..1; QML colors qualify as they are.
+var faviconSurfaceTints = { row: 0.08, selected: 0.08, preview: 0.035 }
+var faviconToneLuminance = { dark: 0.02, light: 0.80 }
+
+function plainColor(color, alpha) {
+  var value = color || {}
+  return {
+    r: Number(value.r) || 0, g: Number(value.g) || 0, b: Number(value.b) || 0,
+    a: alpha === undefined ? (value.a === undefined ? 1 : Number(value.a) || 0) : alpha
+  }
+}
+
+function srgbLinear(channel) {
+  var c = Math.min(1, Math.max(0, channel))
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+// WCAG relative luminance of a color's RGB, ignoring alpha.
+function relativeLuminance(color) {
+  var c = plainColor(color)
+  return 0.2126 * srgbLinear(c.r) + 0.7152 * srgbLinear(c.g) + 0.0722 * srgbLinear(c.b)
+}
+
+// TOP composited source-over onto BASE.
+function over(base, top) {
+  var lower = plainColor(base)
+  var upper = plainColor(top)
+  var a = upper.a + lower.a * (1 - upper.a)
+  if (a <= 0) return { r: 0, g: 0, b: 0, a: 0 }
+  function channel(name) { return (upper[name] * upper.a + lower[name] * lower.a * (1 - upper.a)) / a }
+  return { r: channel("r"), g: channel("g"), b: channel("b"), a: a }
+}
+
+function contrastRatio(first, second) {
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05)
+}
+
+// The opaque color the card is drawn on: the menu background without its alpha,
+// else the theme background, else black or white opposite the text.
+function faviconBaseBackground(colors) {
+  var background = plainColor(colors.background)
+  if (background.a > 0) return plainColor(background, 1)
+  var fallback = plainColor(colors.fallbackBackground)
+  if (fallback.a > 0) return plainColor(fallback, 1)
+  return relativeLuminance(colors.foreground) >= 0.18 ? { r: 0, g: 0, b: 0, a: 1 } : { r: 1, g: 1, b: 1, a: 1 }
+}
+
+// The surface a favicon sits on: "row" (the avatar's tint over the card),
+// "selected" (the tint over the selection), or "preview" (the preview pane).
+function faviconSurface(colors, surface) {
+  var base = faviconBaseBackground(colors)
+  if (surface === "selected")
+    return over(over(base, colors.selectedBackground), plainColor(colors.selectedText, faviconSurfaceTints.selected))
+  return over(base, plainColor(colors.foreground, surface === "preview" ? faviconSurfaceTints.preview : faviconSurfaceTints.row))
+}
+
+// The plate color { r, g, b, a } for a favicon of TONE on SURFACE, or null when
+// it needs none. COLORS: { background, fallbackBackground, foreground,
+// selectedBackground, selectedText }. The plate is never the accent: it is the
+// text or background color when that contrasts, else a neutral.
+function faviconPlate(tone, colors, surface) {
+  if ((tone !== "dark" && tone !== "light") || !colors) return null
+  var surfaceLuminance = relativeLuminance(faviconSurface(colors, surface))
+  if (contrastRatio(surfaceLuminance, faviconToneLuminance[tone]) >= 3) return null
+  var foreground = plainColor(colors.foreground, 0.9)
+  var base = plainColor(faviconBaseBackground(colors), 0.9)
+  if (tone === "dark") {
+    if (relativeLuminance(foreground) >= 0.40) return foreground
+    if (relativeLuminance(base) >= 0.40) return base
+    return { r: 0xf0 / 255, g: 0xf0 / 255, b: 0xf0 / 255, a: 0.9 }
+  }
+  if (relativeLuminance(foreground) <= 0.15) return foreground
+  if (relativeLuminance(base) <= 0.15) return base
+  return { r: 0x1c / 255, g: 0x1c / 255, b: 0x1e / 255, a: 0.9 }
 }
 
 function normalizedTypeFilter(value) {
@@ -1332,6 +1415,12 @@ if (typeof module !== "undefined") {
     faviconHost: faviconHost,
     faviconDirectory: faviconDirectory,
     validFaviconFile: validFaviconFile,
-    faviconResult: faviconResult
+    faviconResult: faviconResult,
+    relativeLuminance: relativeLuminance,
+    over: over,
+    contrastRatio: contrastRatio,
+    faviconBaseBackground: faviconBaseBackground,
+    faviconSurface: faviconSurface,
+    faviconPlate: faviconPlate
   }
 }

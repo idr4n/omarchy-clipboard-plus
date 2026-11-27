@@ -6,9 +6,11 @@ Clipboard.qml runs this helper with the system Python (`-I -S -B`) and the fixed
 argument `fetch`. The normalized host arrives on standard input; clipboard text
 never reaches argv. It prints exactly one JSON line:
 
-    {"status": "ok", "file": "<basename>"}   a PNG inside the cache directory
-    {"status": "none"}                        definitive: no usable favicon
-    {"status": "retry"}                       transient: network, DNS, TLS, timeout
+    {"status": "ok", "file": "<basename>", "tone": "<tone>"}
+                                a PNG inside the cache directory; tone is "dark",
+                                "light", or "" (see the Tone section)
+    {"status": "none"}          definitive: no usable favicon
+    {"status": "retry"}         transient: network, DNS, TLS, timeout
 
 Only `GET https://<host>/favicon.ico` on port 443 is ever sent: never the copied
 path, query, or fragment, and never cleartext. Every resolved address must be
@@ -376,18 +378,23 @@ def request(host, path, deadline):
         secure.close()
 
 
-def fetch_favicon(host, deadline):
-    """The validated PNG for HOST; Definitive or Transient otherwise."""
+def fetch_image(host, deadline):
+    """(png, pixels) for HOST, as favicon_image returns; Definitive or Transient otherwise."""
     path = "/favicon.ico"
     for _ in range(MAX_REDIRECTS + 1):
         kind, value = request(host, path, deadline)
         if kind == "ok":
-            image = favicon_png(value)
+            image = favicon_image(value)
             if image is None:
                 raise Definitive("not a usable image")
             return image
         host, path = redirect_target(host, path, value)
     raise Definitive("too many redirects")
+
+
+def fetch_favicon(host, deadline):
+    """The validated PNG for HOST; Definitive or Transient otherwise."""
+    return fetch_image(host, deadline)[0]
 
 
 # --- Images ----------------------------------------------------------------------
@@ -521,8 +528,11 @@ def bmp_frame(frame):
     return side, bits, bytes(rgba)
 
 
-def ico_png(data):
-    """The PNG for the best frame of a strictly parsed ICO, else None.
+def ico_image(data):
+    """(png, pixels) for the best frame of a strictly parsed ICO, else None.
+
+    PIXELS is the (width, height, rgba) a bitmap frame was decoded to, so its tone
+    needs no second decode; it is None for an embedded PNG frame.
 
     Directory entries must lie inside the body after the directory and must not
     overlap, so no frame is ever parsed twice. Headers are checked first; only the
@@ -558,27 +568,416 @@ def ico_png(data):
             if parsed:
                 bitmaps.append((parsed[0], parsed[1], offset, frame))
     if pngs:
-        return max(pngs, key=lambda item: (item[0], -item[1]))[2]
+        return max(pngs, key=lambda item: (item[0], -item[1]))[2], None
     bitmaps.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
     for _, _, _, frame in bitmaps:
         bitmap = bmp_frame(frame)
         if bitmap is not None:
             side, _, rgba = bitmap
-            return encode_png(side, side, rgba)
+            return encode_png(side, side, rgba), (side, side, rgba)
     return None
+
+
+def ico_png(data):
+    """The PNG for the best frame of a strictly parsed ICO, else None."""
+    image = ico_image(data)
+    return image[0] if image is not None else None
+
+
+def favicon_image(body):
+    """(png, pixels) to store for a response body, or None; see ico_image for PIXELS."""
+    if body[:8] == PNG_SIGNATURE:
+        image = (body, None) if png_size(body) else None
+    elif body[:4] == b"\0\0\1\0":
+        image = ico_image(body)
+    else:
+        image = None
+    if image is None or len(image[0]) > MAX_BODY or png_size(image[0]) is None:
+        return None
+    return image
 
 
 def favicon_png(body):
     """The PNG to store for a response body, or None: only PNG and ICO are accepted."""
-    if body[:8] == PNG_SIGNATURE:
-        image = body if png_size(body) else None
-    elif body[:4] == b"\0\0\1\0":
-        image = ico_png(body)
-    else:
-        image = None
-    if image is None or len(image) > MAX_BODY or png_size(image) is None:
+    image = favicon_image(body)
+    return image[0] if image is not None else None
+
+
+# --- Tone ------------------------------------------------------------------------
+#
+# Favicons come in one variant per site, so a dark single-colour silhouette on
+# transparency (GitHub's octocat) vanishes on a dark theme and a light one on a
+# light theme. The helper classifies each stored icon once: "dark" or "light" for
+# such a silhouette, "" for everything else (colourful icons, icons with their own
+# opaque square, badges with a contrasting glyph). Clipboard.qml puts a "dark" or
+# "light" icon on a contrasting disc only when the theme would hide it. Tone
+# analysis never rejects or delays an icon: any failure, unsupported PNG feature,
+# or exhausted budget gives "".
+
+TONES = ("", "dark", "light")
+TONE_BUDGET_SECONDS = 0.5
+# Time kept back for the store, the prune, and the answer before the backstop.
+TONE_MARGIN_SECONDS = 0.5
+TONE_ROW_CHECK = 32
+TONE_SAMPLES_PER_SIDE = 128
+
+# (colour type) -> (channels, allowed bit depths)
+PNG_FORMATS = {
+    0: (1, (1, 2, 4, 8, 16)),
+    2: (3, (8, 16)),
+    3: (1, (1, 2, 4, 8)),
+    4: (2, (8, 16)),
+    6: (4, (8, 16)),
+}
+PNG_CHECKED_CHUNKS = frozenset((b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND"))
+
+
+def _srgb_linear(value):
+    channel = value / 255.0
+    return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+LINEAR = tuple(_srgb_linear(value) for value in range(256))
+# Sub-byte samples: each byte value -> its samples, most significant first.
+_UNPACKED = {
+    depth: tuple(bytes((byte >> (8 - depth * (index + 1))) & ((1 << depth) - 1)
+                       for index in range(8 // depth)) for byte in range(256))
+    for depth in (1, 2, 4)
+}
+# Sub-byte gray scaled to 0..255.
+_GRAY_SCALE = {
+    depth: bytes(min(255, value * (255 // ((1 << depth) - 1))) for value in range(256))
+    for depth in (1, 2, 4)
+}
+
+
+def _add_rows(first, second, mask_low, mask_high, length):
+    """FIRST + SECOND byte by byte, modulo 256, using arbitrary-precision ints."""
+    x = int.from_bytes(first, "big")
+    y = int.from_bytes(second, "big")
+    return bytearray((((x & mask_low) + (y & mask_low)) ^ ((x ^ y) & mask_high)).to_bytes(length, "big"))
+
+
+def _unfilter(kind, line, previous, bpp, mask_low, mask_high):
+    """One reconstructed PNG row, or None for an unknown filter type.
+
+    Sub, Average, and Paeth run lane by lane (one lane per byte of a pixel), so the
+    left neighbour is a local variable rather than an index into the row.
+    """
+    length = len(line)
+    if kind == 0:
+        return bytearray(line)
+    if kind == 2:
+        return _add_rows(line, previous, mask_low, mask_high, length)
+    if kind not in (1, 3, 4):
         return None
-    return image
+    current = bytearray(length)
+    for lane in range(min(bpp, length)):
+        out = bytearray()
+        append = out.append
+        a = 0
+        if kind == 1:
+            for x in line[lane::bpp]:
+                a = (x + a) & 255
+                append(a)
+        elif kind == 3:
+            for x, b in zip(line[lane::bpp], previous[lane::bpp]):
+                a = (x + ((a + b) >> 1)) & 255
+                append(a)
+        else:
+            # Paeth, branch-only; at the left edge a = c = 0, so the predictor is b.
+            c = 0
+            for x, b in zip(line[lane::bpp], previous[lane::bpp]):
+                pa = b - c
+                pb = a - c
+                pc = pa + pb
+                if pa < 0:
+                    pa = -pa
+                if pb < 0:
+                    pb = -pb
+                if pc < 0:
+                    pc = -pc
+                if pa <= pb and pa <= pc:
+                    a = (x + a) & 255
+                elif pb <= pc:
+                    a = (x + b) & 255
+                else:
+                    a = (x + c) & 255
+                append(a)
+                c = b
+        current[lane::bpp] = out
+    return current
+
+
+def _unpack(row, depth, width):
+    """Native-depth sample values of a sub-byte row, padding bits dropped."""
+    table = _UNPACKED[depth]
+    return b"".join(table[byte] for byte in row)[:width]
+
+
+def png_chunks(data):
+    """(ihdr, palette, transparency, idat) of a strictly walked PNG, else None."""
+    if png_size(data) is None:
+        return None
+    size = len(data)
+    position = 8
+    ihdr = palette = transparency = None
+    idat = []
+    # 0: before IDAT, 1: inside the IDAT run, 2: after it.
+    phase = 0
+    while position + 12 <= size:
+        length, kind = struct.unpack(">I4s", data[position:position + 8])
+        if length > size - position - 12:
+            return None
+        body = data[position + 8:position + 8 + length]
+        if kind in PNG_CHECKED_CHUNKS:
+            crc = struct.unpack(">I", data[position + 8 + length:position + 12 + length])[0]
+            if zlib.crc32(kind + body) & 0xffffffff != crc:
+                return None
+        position += 12 + length
+        if kind == b"IDAT":
+            if phase == 2:
+                return None
+            phase = 1
+            idat.append(body)
+            continue
+        if phase == 1:
+            phase = 2
+        if kind == b"IHDR":
+            if ihdr is not None:
+                return None
+            ihdr = body
+        elif kind == b"PLTE":
+            if phase or palette is not None or transparency is not None:
+                return None
+            if not 3 <= length <= 768 or length % 3:
+                return None
+            palette = body
+        elif kind == b"tRNS":
+            if phase or transparency is not None:
+                return None
+            transparency = body
+        elif kind == b"IEND":
+            return (ihdr, palette, transparency, b"".join(idat)) if idat else None
+        elif not kind[0] & 0x20:
+            # An unknown critical chunk: the image cannot be read correctly.
+            return None
+    return None
+
+
+def png_pixels(data, end):
+    """(width, height, rgba) of a non-interlaced PNG, or None.
+
+    Every PNG colour type and bit depth is read; 16-bit samples keep their high
+    byte. END is a time.monotonic() value; past it, decoding gives up.
+    """
+    chunks = png_chunks(data)
+    if chunks is None:
+        return None
+    ihdr, palette, transparency, idat = chunks
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", ihdr)
+    if compression != 0 or filtering != 0 or interlace != 0 or color not in PNG_FORMATS:
+        return None
+    channels, depths = PNG_FORMATS[color]
+    if depth not in depths:
+        return None
+    color_key = None
+    rgba_palette = None
+    if color == 3:
+        if palette is None:
+            return None
+        entries = len(palette) // 3
+        if transparency is not None and len(transparency) > entries:
+            return None
+        alphas = (transparency or b"") + b"\xff" * (entries - len(transparency or b""))
+        rgba_palette = [palette[3 * index:3 * index + 3] + alphas[index:index + 1] for index in range(entries)]
+    elif transparency is not None:
+        if color == 0 and len(transparency) == 2:
+            color_key = struct.unpack(">H", transparency)
+        elif color == 2 and len(transparency) == 6:
+            color_key = struct.unpack(">HHH", transparency)
+        else:
+            return None
+    if color == 0 and depth <= 8:
+        # The colour key compares native-depth samples, before scaling.
+        key_value = color_key[0] if color_key is not None else -1
+        alpha_table = bytes(0 if value == key_value else 255 for value in range(256))
+
+    bits_per_pixel = channels * depth
+    row_bytes = (width * bits_per_pixel + 7) // 8
+    expected = height * (row_bytes + 1)
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(idat, expected + 1)
+    except zlib.error:
+        return None
+    if not inflater.eof or inflater.unconsumed_tail or len(raw) != expected:
+        return None
+
+    bpp = max(1, (bits_per_pixel + 7) // 8)
+    mask_low = int.from_bytes(b"\x7f" * row_bytes, "big")
+    mask_high = int.from_bytes(b"\x80" * row_bytes, "big")
+    previous = bytearray(row_bytes)
+    rgba = bytearray(width * height * 4)
+    opaque = b"\xff" * width
+    for row in range(height):
+        if row % TONE_ROW_CHECK == 0 and time.monotonic() > end:
+            return None
+        start = row * (row_bytes + 1)
+        current = _unfilter(raw[start], raw[start + 1:start + 1 + row_bytes], previous, bpp,
+                            mask_low, mask_high)
+        if current is None:
+            return None
+        previous = current
+        out = bytearray(width * 4)
+        if color == 6:
+            out[:] = current if depth == 8 else current[0::2]
+        elif color == 4:
+            step = 2 if depth == 8 else 4
+            gray = current[0::step]
+            out[0::4] = gray
+            out[1::4] = gray
+            out[2::4] = gray
+            out[3::4] = current[step // 2::step]
+        elif color == 2:
+            if depth == 8:
+                red, green, blue = current[0::3], current[1::3], current[2::3]
+            else:
+                red, green, blue = current[0::6], current[2::6], current[4::6]
+            out[0::4] = red
+            out[1::4] = green
+            out[2::4] = blue
+            if color_key is None:
+                out[3::4] = opaque
+            elif depth == 8:
+                out[3::4] = bytes(0 if pixel == color_key else 255 for pixel in zip(red, green, blue))
+            else:
+                samples = struct.unpack(">%dH" % (3 * width), bytes(current))
+                out[3::4] = bytes(0 if samples[3 * x:3 * x + 3] == color_key else 255 for x in range(width))
+        elif color == 0:
+            if depth < 8:
+                samples = _unpack(current, depth, width)
+                gray = samples.translate(_GRAY_SCALE[depth])
+                alpha = samples.translate(alpha_table)
+            elif depth == 8:
+                gray = bytes(current)
+                alpha = gray.translate(alpha_table)
+            else:
+                gray = bytes(current[0::2])
+                if color_key is None:
+                    alpha = opaque
+                else:
+                    samples = struct.unpack(">%dH" % width, bytes(current))
+                    alpha = bytes(0 if sample == color_key[0] else 255 for sample in samples)
+            out[0::4] = gray
+            out[1::4] = gray
+            out[2::4] = gray
+            out[3::4] = alpha
+        else:
+            indices = _unpack(current, depth, width) if depth < 8 else bytes(current)
+            if max(indices) >= len(rgba_palette):
+                return None
+            out[:] = b"".join([rgba_palette[index] for index in indices])
+        rgba[row * width * 4:(row + 1) * width * 4] = out
+    return width, height, bytes(rgba)
+
+
+def rgba_tone(width, height, rgba):
+    """"dark", "light", or "" for top-down 8-bit RGBA pixels; see the Tone notes above."""
+    alphas = rgba[3::4]
+    # The outer edge, every pixel once.
+    edge = bytearray(alphas[:width])
+    if height > 1:
+        edge += alphas[(height - 1) * width:height * width]
+    if height > 2:
+        edge += alphas[width:(height - 1) * width:width]
+        if width > 1:
+            edge += alphas[2 * width - 1:(height - 1) * width:width]
+    border_transparent = sum(1 for value in edge if value < 128) / len(edge)
+
+    # Real pixels on a stride grid: box downscaling would erase thin strokes.
+    step_x = max(1, width // TONE_SAMPLES_PER_SIDE)
+    step_y = max(1, height // TONE_SAMPLES_PER_SIDE)
+    linear = LINEAR
+    # Two alpha buckets: [count, alpha, luminance, bright, dark, vivid].
+    primary = [0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    fallback = [0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    total = 0
+    row_stride = width * 4
+    for y in range(0, height, step_y):
+        base = y * row_stride
+        for at in range(base + 3, base + row_stride, 4 * step_x):
+            total += 1
+            alpha = rgba[at]
+            if alpha < 32:
+                continue
+            bucket = primary if alpha >= 128 else fallback
+            red, green, blue = linear[rgba[at - 3]], linear[rgba[at - 2]], linear[rgba[at - 1]]
+            weight = alpha / 255.0
+            luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+            high = red if red > green else green
+            if blue > high:
+                high = blue
+            low = red if red < green else green
+            if blue < low:
+                low = blue
+            bucket[0] += 1
+            bucket[1] += weight
+            bucket[2] += weight * luminance
+            if luminance >= 0.25:
+                bucket[3] += weight
+            if luminance <= 0.20:
+                bucket[4] += weight
+            if high - low >= 0.50:
+                bucket[5] += weight
+    active = primary if primary[0] >= 0.01 * total else fallback
+    _, alpha_sum, luminance_sum, bright, dark, vivid = active
+    if alpha_sum <= 0:
+        return ""
+    coverage = alpha_sum / total
+    if border_transparent < 0.05 and coverage >= 0.92:
+        return ""
+    if vivid / alpha_sum >= 0.08:
+        return ""
+    mean = luminance_sum / alpha_sum
+    if mean <= 0.08 and bright / alpha_sum < 0.03:
+        return "dark"
+    if mean >= 0.60 and dark / alpha_sum < 0.03:
+        return "light"
+    return ""
+
+
+def tone_end(deadline):
+    """The monotonic time tone analysis must finish by, or None when there is none left."""
+    now = time.monotonic()
+    budget = TONE_BUDGET_SECONDS
+    if deadline is not None:
+        budget = min(budget, deadline.end - now - TONE_MARGIN_SECONDS)
+    return now + budget if budget > 0 else None
+
+
+def png_tone(png, deadline=None):
+    """The tone of a stored PNG; "" on any failure. DEADLINE bounds the work."""
+    try:
+        end = tone_end(deadline)
+        if end is None:
+            return ""
+        pixels = png_pixels(png, end)
+        return rgba_tone(*pixels) if pixels is not None else ""
+    except Exception:  # Fail open: an icon Qt can render is never lost to its tone.
+        return ""
+
+
+def image_tone(png, pixels, deadline=None):
+    """The tone of a fetched image, reusing the pixels a bitmap frame was decoded to."""
+    if pixels is None:
+        return png_tone(png, deadline)
+    try:
+        if tone_end(deadline) is None:
+            return ""
+        return rgba_tone(*pixels)
+    except Exception:  # Fail open, as in png_tone.
+        return ""
 
 
 # --- Cache -----------------------------------------------------------------------
@@ -693,12 +1092,19 @@ def image_name(host, png):
 
 
 def parse_record(data):
-    """A cache record's fields, or None when anything is out of shape."""
+    """A cache record's fields, or None when anything is out of shape.
+
+    Version 2 adds `tone` to ok records. Version 1 records (no tone) still parse, so
+    prune() keeps them; cached_result() upgrades an ok one when it is read.
+    """
     try:
         record = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("version") != 1:
+    if not isinstance(record, dict):
+        return None
+    version = record.get("version")
+    if type(version) is not int or version not in (1, 2):
         return None
     status, fetched = record.get("status"), record.get("fetchedAt")
     if status not in ("ok", "none", "retry") or isinstance(fetched, bool) or not isinstance(fetched, (int, float)):
@@ -710,18 +1116,43 @@ def parse_record(data):
             return None
     elif "file" in record:
         return None
+    if version == 2 and status == "ok":
+        if record.get("tone") not in TONES:
+            return None
+    elif "tone" in record:
+        return None
     return record
 
 
-def valid_cached_image(directory_fd, host, name):
+def cached_image(directory_fd, host, name):
+    """The bytes of HOST's cached image NAME when they still match it, else None."""
     if not name.startswith(host_key(host) + "-"):
-        return False
+        return None
     png = read_private(directory_fd, name, MAX_BODY)
-    return png is not None and png_size(png) is not None and image_name(host, png) == name
+    if png is None or png_size(png) is None or image_name(host, png) != name:
+        return None
+    return png
 
 
-def cached_result(directory_fd, host, now):
-    """The fresh cached answer for HOST, or None when it must be fetched."""
+def valid_cached_image(directory_fd, host, name):
+    return cached_image(directory_fd, host, name) is not None
+
+
+def record_bytes(host, status, fetched, name=None, tone=None):
+    record = {"version": 2, "host": host, "status": status, "fetchedAt": fetched}
+    if status == "ok":
+        record["file"] = name
+        record["tone"] = tone
+    return json.dumps(record, sort_keys=True).encode("ascii")
+
+
+def cached_result(directory_fd, host, now, deadline=None):
+    """The fresh cached answer for HOST, or None when it must be fetched.
+
+    A version 1 ok record gets its tone from the stored image and is rewritten as
+    version 2 with its original fetchedAt, without the network or a prune; if the
+    rewrite fails the hit is still served. DEADLINE bounds that tone analysis.
+    """
     data = read_private(directory_fd, host_key(host) + ".json", MAX_RECORD_BYTES)
     record = parse_record(data) if data is not None else None
     if record is None or record["host"] != host:
@@ -731,25 +1162,39 @@ def cached_result(directory_fd, host, now):
     if age < -FUTURE_SKEW or age >= ttl:
         return None
     if record["status"] == "ok":
-        if not valid_cached_image(directory_fd, host, record["file"]):
+        png = cached_image(directory_fd, host, record["file"])
+        if png is None:
             return None
-        return {"status": "ok", "file": record["file"]}
+        if record["version"] == 2:
+            tone = record["tone"]
+        else:
+            tone = png_tone(png, deadline)
+            try:
+                write_private(directory_fd, host_key(host) + ".json",
+                              record_bytes(host, "ok", record["fetchedAt"], record["file"], tone))
+            except OSError:
+                pass
+        return {"status": "ok", "file": record["file"], "tone": tone}
     return {"status": record["status"]}
 
 
-def store(directory_fd, host, status, png, now):
-    """Record the answer for HOST (and its image), then prune. Returns the result."""
-    record = {"version": 1, "host": host, "status": status, "fetchedAt": int(now)}
+def store(directory_fd, host, status, png, now, tone=None):
+    """Record the answer for HOST (and its image), then prune. Returns the result.
+
+    TONE is the image's tone when the caller already knows it; otherwise it is
+    computed from PNG here.
+    """
+    name = None
     if status == "ok":
         name = image_name(host, png)
         if not valid_cached_image(directory_fd, host, name):
             write_private(directory_fd, name, png)
-        record["file"] = name
-    write_private(directory_fd, host_key(host) + ".json",
-                  json.dumps(record, sort_keys=True).encode("ascii"))
+        if tone is None:
+            tone = png_tone(png)
+    write_private(directory_fd, host_key(host) + ".json", record_bytes(host, status, int(now), name, tone))
     prune(directory_fd, now)
     if status == "ok":
-        return {"status": "ok", "file": record["file"]}
+        return {"status": "ok", "file": name, "tone": tone}
     return {"status": status}
 
 
@@ -820,21 +1265,25 @@ def prune(directory_fd, now):
 def run(host, now=None):
     """The result for an already normalized HOST, from the cache or the network."""
     deadline = Deadline(DEADLINE_SECONDS)
+    # Tone analysis may run past the network deadline, but always ends well before
+    # the alarm backstop could turn a fetched icon into a retry.
+    tone_deadline = Deadline(BACKSTOP_SECONDS)
     directory_fd = open_cache()
     try:
         moment = time.time() if now is None else now
-        cached = cached_result(directory_fd, host, moment)
+        cached = cached_result(directory_fd, host, moment, tone_deadline)
         if cached is not None:
             return cached
-        png = None
+        png = tone = None
         try:
-            png = fetch_favicon(host, deadline)
+            png, pixels = fetch_image(host, deadline)
             status = "ok"
+            tone = image_tone(png, pixels, tone_deadline)
         except Definitive:
             status = "none"
         except Transient:
             status = "retry"
-        return store(directory_fd, host, status, png, time.time() if now is None else now)
+        return store(directory_fd, host, status, png, time.time() if now is None else now, tone)
     finally:
         _close(directory_fd)
 

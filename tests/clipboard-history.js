@@ -386,14 +386,111 @@ assert.ok(history.validFaviconFile(faviconName));
 for (const name of ["", "../" + faviconName, faviconName + "\n", faviconName.toUpperCase(), "a".repeat(64) + ".png",
   "a".repeat(64) + "-0123456789abcdef.svg", "/tmp/" + faviconName, null])
   assert.equal(history.validFaviconFile(name), false, String(name));
-assert.deepEqual(history.faviconResult(0, '{"status": "ok", "file": "' + faviconName + '"}\n'), { status: "ok", file: faviconName });
-assert.deepEqual(history.faviconResult(0, '{"status": "none"}\n'), { status: "none", file: "" });
-assert.deepEqual(history.faviconResult(0, '{"status": "retry"}\n'), { status: "retry", file: "" });
+// An older helper's line has no tone; it counts as "".
+assert.deepEqual(history.faviconResult(0, '{"status": "ok", "file": "' + faviconName + '"}\n'), { status: "ok", file: faviconName, tone: "" });
+for (const tone of ["", "dark", "light"])
+  assert.deepEqual(history.faviconResult(0, JSON.stringify({ status: "ok", file: faviconName, tone }) + "\n"),
+    { status: "ok", file: faviconName, tone });
+assert.deepEqual(history.faviconResult(0, '{"status": "none"}\n'), { status: "none", file: "", tone: "" });
+assert.deepEqual(history.faviconResult(0, '{"status": "retry"}\n'), { status: "retry", file: "", tone: "" });
 for (const [code, output] of [
   [1, '{"status": "none"}\n'], [-1, ""], [0, ""], [0, '{"status": "none"}'], [0, '{"status": "none"}\n{"status": "none"}\n'],
   [0, '{"status": "ok", "file": "../../etc/passwd"}\n'], [0, '{"status": "ok"}\n'], [0, "[]\n"], [0, "null\n"],
   [0, '{"status": "maybe"}\n'], [0, "not json\n"],
+  ...["Dark", "blue", null, 0, 1, true, [], {}].map((tone) => [0, JSON.stringify({ status: "ok", file: faviconName, tone }) + "\n"]),
+  [1, JSON.stringify({ status: "ok", file: faviconName, tone: "dark" }) + "\n"],
 ]) assert.equal(history.faviconResult(code, output).status, "retry", JSON.stringify([code, output]));
+
+// Favicon plates: colors are { r, g, b, a } in 0..1.
+function hex(value, a = 1) {
+  return { r: parseInt(value.slice(1, 3), 16) / 255, g: parseInt(value.slice(3, 5), 16) / 255,
+    b: parseInt(value.slice(5, 7), 16) / 255, a };
+}
+function sameColor(actual, expected, message) {
+  assert.ok(actual, message);
+  for (const channel of ["r", "g", "b", "a"])
+    assert.ok(Math.abs(actual[channel] - expected[channel]) < 1e-9, message + " (" + channel + ")");
+}
+assert.ok(Math.abs(history.relativeLuminance(hex("#ffffff")) - 1) < 1e-12);
+assert.equal(history.relativeLuminance(hex("#000000")), 0);
+assert.ok(Math.abs(history.relativeLuminance(hex("#808080")) - 0.2158605) < 1e-6);
+assert.ok(Math.abs(history.contrastRatio(1, 0) - 21) < 1e-12);
+assert.equal(history.contrastRatio(0.2, 0.2), 1);
+sameColor(history.over(hex("#000000"), hex("#ffffff", 0.5)), { r: 0.5, g: 0.5, b: 0.5, a: 1 }, "half white over black");
+sameColor(history.over(hex("#ff0000", 0.5), hex("#0000ff", 0.5)), { r: 1 / 3, g: 0, b: 2 / 3, a: 0.75 }, "translucent over translucent");
+sameColor(history.over(hex("#000000", 0), hex("#000000", 0)), { r: 0, g: 0, b: 0, a: 0 }, "nothing over nothing");
+
+// Omarchy's default menu selection is the text color at 8%, with the accent as text.
+const darkTheme = {
+  background: hex("#101315"), fallbackBackground: hex("#101315"), foreground: hex("#cacccc"),
+  selectedBackground: hex("#cacccc", 0.08), selectedText: hex("#7aa2f7"),
+};
+const lightTheme = {
+  background: hex("#fafafa"), fallbackBackground: hex("#fafafa"), foreground: hex("#383a42"),
+  selectedBackground: hex("#383a42", 0.08), selectedText: hex("#4078f2"),
+};
+const surfaces = ["row", "selected", "preview"];
+function plates(tone, theme) { return surfaces.map((surface) => history.faviconPlate(tone, theme, surface)); }
+
+// Dark themes: dark icons get the text color as a light plate everywhere; light icons none.
+for (const plate of plates("dark", darkTheme)) sameColor(plate, hex("#cacccc", 0.9), "dark icon on a dark theme");
+assert.deepEqual(plates("light", darkTheme), [null, null, null]);
+for (const tone of ["", undefined, "Dark", "blue"]) {
+  assert.deepEqual(plates(tone, darkTheme), [null, null, null], String(tone));
+  assert.deepEqual(plates(tone, lightTheme), [null, null, null], String(tone));
+}
+// Light themes: the mirror image.
+for (const plate of plates("light", lightTheme)) sameColor(plate, hex("#383a42", 0.9), "light icon on a light theme");
+assert.deepEqual(plates("dark", lightTheme), [null, null, null]);
+// Text that does not contrast falls back to the background, then a neutral.
+const dimDark = Object.assign({}, darkTheme, { foreground: hex("#6c7086") });
+sameColor(history.faviconPlate("dark", dimDark, "row"), hex("#f0f0f0", 0.9), "dark icon, dim text");
+const greyLight = Object.assign({}, lightTheme, { foreground: hex("#8a8a8a") });
+sameColor(history.faviconPlate("light", greyLight, "row"), hex("#1c1c1e", 0.9), "light icon, grey text");
+const midGrey = Object.assign({}, lightTheme, { background: hex("#7f7f7f"), fallbackBackground: hex("#7f7f7f"), foreground: hex("#ffffff") });
+sameColor(history.faviconPlate("light", midGrey, "row"), hex("#1c1c1e", 0.9), "light icon on mid grey");
+assert.equal(history.faviconPlate("dark", midGrey, "row"), null, "a dark icon reads on mid grey");
+
+// A translucent card counts as its opaque color; a fully transparent one falls back
+// to the theme background, then to black or white opposite the text.
+for (const alpha of [0.4, 1]) {
+  const theme = Object.assign({}, darkTheme, { background: hex("#101315", alpha) });
+  sameColor(history.faviconBaseBackground(theme), hex("#101315"), "card at alpha " + alpha);
+  for (const plate of plates("dark", theme)) sameColor(plate, hex("#cacccc", 0.9), "dark icon, card alpha " + alpha);
+}
+const clearCard = Object.assign({}, lightTheme, { background: hex("#fafafa", 0), fallbackBackground: hex("#202020") });
+sameColor(history.faviconBaseBackground(clearCard), hex("#202020"), "transparent card, theme background");
+const clearAll = Object.assign({}, darkTheme, { background: hex("#101315", 0), fallbackBackground: hex("#101315", 0) });
+sameColor(history.faviconBaseBackground(clearAll), hex("#000000"), "transparent everything, light text");
+sameColor(history.faviconBaseBackground(Object.assign({}, clearAll, { foreground: hex("#202020") })), hex("#ffffff"),
+  "transparent everything, dark text");
+sameColor(history.faviconPlate("dark", clearAll, "row"), hex("#cacccc", 0.9), "dark icon on a transparent dark card");
+
+// An opaque selection changes only the selected row, and the plate is never the accent.
+const brightAccent = Object.assign({}, darkTheme, { selectedBackground: hex("#7aa2f7"), selectedText: hex("#ffffff") });
+assert.equal(history.faviconPlate("dark", brightAccent, "selected"), null, "a dark icon reads on a bright selection");
+sameColor(history.faviconPlate("dark", brightAccent, "row"), hex("#cacccc", 0.9), "unselected rows keep their plate");
+sameColor(history.faviconPlate("light", brightAccent, "selected"), hex("#101315", 0.9), "light icon on a bright selection");
+assert.equal(history.faviconPlate("light", brightAccent, "row"), null);
+const darkAccent = Object.assign({}, lightTheme, { selectedBackground: hex("#1e3a8a"), selectedText: hex("#ffffff") });
+assert.equal(history.faviconPlate("light", darkAccent, "selected"), null, "a light icon reads on a dark selection");
+sameColor(history.faviconPlate("dark", darkAccent, "selected"), hex("#fafafa", 0.9), "dark icon on a dark selection");
+const translucentAccent = Object.assign({}, darkTheme, { selectedBackground: hex("#7aa2f7", 0.3), selectedText: hex("#7aa2f7") });
+sameColor(history.faviconPlate("dark", translucentAccent, "selected"), hex("#cacccc", 0.9), "dark icon on a translucent selection");
+for (const theme of [darkTheme, lightTheme, brightAccent, darkAccent, translucentAccent, dimDark, greyLight, midGrey, clearAll])
+  for (const tone of ["dark", "light"]) {
+    const plate = history.faviconPlate(tone, theme, "selected");
+    if (!plate) continue;
+    const accent = theme.selectedText;
+    assert.ok(Math.abs(plate.r - accent.r) + Math.abs(plate.g - accent.g) + Math.abs(plate.b - accent.b) > 1e-6,
+      "a selected row's plate used the accent");
+  }
+// The preview pane's lighter tint: a light icon on a mid-light theme.
+const paleTheme = { background: hex("#c8c8c8"), fallbackBackground: hex("#c8c8c8"), foreground: hex("#202020"),
+  selectedBackground: hex("#202020", 0.08), selectedText: hex("#2050c0") };
+sameColor(history.faviconPlate("light", paleTheme, "preview"), hex("#202020", 0.9), "light icon in a pale preview");
+assert.ok(history.relativeLuminance(history.faviconSurface(paleTheme, "preview"))
+  > history.relativeLuminance(history.faviconSurface(paleTheme, "row")), "the preview tint is lighter than the row tint");
 
 const unicodeLines = " alpha\tbeta\r\nγ\u00a0δ\r猫\u2028🙂\u2029last\n";
 const beyondPreview = "first\n" + "word ".repeat(3000) + "\nlast";

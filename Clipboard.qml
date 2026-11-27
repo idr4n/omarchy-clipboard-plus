@@ -110,7 +110,7 @@ Item {
   ]
 
   // Link favicons (docs/clipboard-layout-pins/spec.md, slice 3). The session map
-  // (host -> { status, file, expires }) keeps scrolling and filtering from respawning
+  // (host -> { status, file, tone, expires }) keeps scrolling and filtering from respawning
   // the helper; ClipboardFavicon.py keeps the persistent cache. One helper runs at a
   // time, fed only by link rows inside the visible list area, and it never takes the
   // overlay's external-action state.
@@ -166,6 +166,15 @@ Item {
   property color scrim: Color.menu.scrim
   property color selectedBackground: Color.menu.selectedBackground
   property color selectedText: Color.menu.selectedText
+  // The theme colors a favicon plate is chosen against (ClipboardHistory.faviconPlate);
+  // rebuilt when the theme changes, so plates follow it live.
+  readonly property var faviconColors: ({
+    background: root.background,
+    fallbackBackground: Color.background,
+    foreground: root.foreground,
+    selectedBackground: root.selectedBackground,
+    selectedText: root.selectedText
+  })
   readonly property int cornerRadius: Style.cornerRadius
   // Surfaces nested one level inside the card follow its corners; see the corner rule in docs/clipboard-layout-pins/spec.md.
   readonly property real innerRadius: root.cornerRadius > 0
@@ -1162,6 +1171,19 @@ Item {
     return Util.fileUrl(root.faviconDirectory + "/" + state.file)
   }
 
+  // "dark", "light", or "" for a loaded favicon; REVISION as in faviconSource.
+  function faviconTone(host, revision) {
+    var state = root.faviconState(host)
+    return state && state.status === "ok" ? state.tone : ""
+  }
+
+  // A plate color for HOST's favicon on SURFACE ("row", "selected", "preview"), or
+  // transparent when it reads without one.
+  function faviconPlateColor(host, revision, colors, surface) {
+    var plate = ClipboardHistory.faviconPlate(root.faviconTone(host, revision), colors, surface)
+    return plate ? Qt.rgba(plate.r, plate.g, plate.b, plate.a) : "transparent"
+  }
+
   function faviconKnown(host) {
     var state = root.faviconState(host)
     return !!state && Date.now() < state.expires
@@ -1170,7 +1192,10 @@ Item {
   function setFaviconState(host, result) {
     var states = root.faviconStates
     if (!Object.prototype.hasOwnProperty.call(states, host) && Object.keys(states).length >= root.faviconMapLimit) states = {}
-    states[host] = { status: result.status, file: result.file, expires: Date.now() + root.faviconLifetimes[result.status] }
+    states[host] = {
+      status: result.status, file: result.file, tone: result.tone || "",
+      expires: Date.now() + root.faviconLifetimes[result.status]
+    }
     root.faviconStates = states
     root.faviconRevision++
   }
@@ -1227,7 +1252,7 @@ Item {
       callback: function(exitCode, output, errors) { root.finishFavicon(generation, host, exitCode, output) }
     })
     if (!job) {
-      root.setFaviconState(host, { status: "retry", file: "" })
+      root.setFaviconState(host, { status: "retry", file: "", tone: "" })
       return
     }
     root.faviconJob = job
@@ -2462,12 +2487,28 @@ Item {
                       readonly property bool isColor: row.colorHex.length > 0
                       readonly property bool pictured: thumbnail.status === Image.Ready
                       readonly property bool favicon: rowFavicon.status === Image.Ready
+                      // A contrasting disc under a dark or light single-color favicon
+                      // when this row's surface would hide it; only once it has loaded,
+                      // so the fallback link icon never sits on one.
+                      readonly property color plate: avatar.favicon && !avatar.isColor && !avatar.pictured
+                        ? root.faviconPlateColor(row.faviconHost, root.faviconRevision, root.faviconColors,
+                          row.hasCursor ? "selected" : "row")
+                        : "transparent"
 
                       Rectangle {
                         anchors.fill: parent
                         visible: !avatar.isColor && !avatar.pictured
                         radius: width / 2
                         color: Util.alpha(row.contentColor, 0.08)
+                      }
+
+                      Rectangle {
+                        anchors.centerIn: parent
+                        width: Math.round(parent.width * 0.7)
+                        height: width
+                        visible: avatar.plate.a > 0
+                        radius: width / 2
+                        color: avatar.plate
                       }
 
                       HugeIcon {
@@ -2788,17 +2829,35 @@ Item {
                   spacing: Style.space(10)
 
                   Item {
+                    id: previewFaviconFrame
                     width: parent.height
                     height: parent.height
+                    // As on the row avatar: a disc filling the frame, with the favicon
+                    // inset on it, only when the preview surface would hide it.
+                    readonly property color plate: previewLinkHeader.shown && previewLinkHeader.favicon
+                      ? root.faviconPlateColor(previewPane.activeRow.faviconHost, root.faviconRevision,
+                        root.faviconColors, "preview")
+                      : "transparent"
+                    readonly property bool plated: plate.a > 0
+
+                    Rectangle {
+                      anchors.fill: parent
+                      visible: previewFaviconFrame.plated
+                      radius: width / 2
+                      color: previewFaviconFrame.plate
+                    }
 
                     Image {
                       id: previewFavicon
-                      anchors.fill: parent
+                      anchors.centerIn: parent
+                      width: previewFaviconFrame.plated ? Math.round(parent.width * 0.68) : parent.width
+                      height: width
                       visible: previewLinkHeader.favicon
                       source: previewLinkHeader.shown
                         ? root.faviconSource(previewPane.activeRow.faviconHost, root.faviconRevision) : ""
-                      sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
-                      sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
+                      // Sized from the frame, not the image, so the inset never reloads it.
+                      sourceSize.width: Math.max(1, Math.ceil(parent.width * Screen.devicePixelRatio))
+                      sourceSize.height: Math.max(1, Math.ceil(parent.height * Screen.devicePixelRatio))
                       fillMode: Image.PreserveAspectFit
                       asynchronous: true
                       smooth: true
