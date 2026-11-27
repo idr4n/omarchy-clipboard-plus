@@ -49,6 +49,10 @@ thumbnail) and their display position. The preview sits in its own card with a
 `TYPE · i OF n` caption and the row details at the bottom. Frames inside the card
 follow the window's corner rounding, so a square window keeps square frames.
 
+A theme can give the card and the Actions window a soft drop shadow by setting
+`shadow = 1` in its `shell.menu.toml`. Omarchy has no shadow setting of its own,
+so themes that leave the key out, including every stock theme, stay flat.
+
 Subtitles show full word/line counts for retained text and colors, file counts
 and a shared directory when available, link domains, or image MIME. Words are whitespace-delimited;
 line counts include an empty final line after a trailing line break. Counts are

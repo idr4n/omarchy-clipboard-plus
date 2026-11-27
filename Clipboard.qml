@@ -2,6 +2,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as NativeDialogs
 import QtQuick.Effects
@@ -2073,6 +2074,16 @@ Item {
       }
     }
 
+    RectangularShadow {
+      visible: Color.shellValues["menu.shadow"] === "1"
+      anchors.fill: card
+      radius: card.radius
+      blur: 32
+      spread: 0
+      offset: Qt.vector2d(0, 5)
+      color: "#5c000000"
+    }
+
     BorderSurface {
       id: card
       width: root.cardWidth
@@ -3175,6 +3186,16 @@ Item {
           hoverEnabled: true
           onClicked: root.closeActions()
           onWheel: function(wheel) { wheel.accepted = true }
+        }
+
+        RectangularShadow {
+          visible: Color.shellValues["menu.shadow"] === "1"
+          anchors.fill: actionsCard
+          radius: actionsCard.radius
+          blur: 28
+          spread: 0
+          offset: Qt.vector2d(0, 5)
+          color: "#5c000000"
         }
 
         BorderSurface {
