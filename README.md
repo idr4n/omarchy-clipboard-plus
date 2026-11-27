@@ -4,7 +4,7 @@ A keyboard-first clipboard history overlay for Omarchy Quattro. Search and filte
 entries, preview text and images, and use contextual actions to transform text,
 work with colors, or edit an image without changing the original.
 
-![Clipboard Plus cover: the headline "Find it. Refine it. Paste it." beside the clipboard overlay with an image entry selected and its Actions menu open](preview.png)
+![Clipboard Plus cover: the title, a short tagline, and the Ctrl+P and Ctrl+. shortcuts beside the overlay with a pinned color selected](preview.png)
 
 Clipboard Plus is a UI companion to Omarchy's built-in `omarchy.clipboard`
 plugin. It reads the same resident history and uses Omarchy's clipboard
@@ -28,7 +28,11 @@ helpers, so it does not start another `wl-paste` watcher or Quickshell process.
 
 ## Overview
 
-![Clipboard Plus with type filters, two-line history rows, and a color preview](preview-overview.png)
+![Clipboard Plus with named pins above recent history, site favicons on link rows, and an image entry previewed](preview-overview.png)
+
+![Clipboard Plus in a light theme with a pinned color previewed](preview-light.png)
+
+![Clipboard Plus open over an Omarchy desktop](preview-desktop.png)
 
 ## Row details
 
@@ -225,7 +229,7 @@ entry. Type to match action names and aliases, case-insensitively, including fuz
 abbreviations such as `cpy` for Copy or `brw url` for Open in browser. Multiple
 terms must all match the same action. This search never changes the history query.
 
-![Searchable Actions menu with color commands and an overflow scroll indicator](preview-actions.png)
+![Searchable Actions menu for a pinned color, with Unpin, Rename pin, and color commands](preview-actions.png)
 
 The menu shows only applicable actions:
 
