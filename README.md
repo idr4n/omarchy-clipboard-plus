@@ -78,10 +78,15 @@ without user information or a port. URLs embedded in prose, multiple links in
 one entry, and incomplete or unsafe values remain Text. Recognized links are
 excluded from Text; image URLs remain Links, not local image previews.
 
-Classification makes no network requests. Copy, paste, edit, and `Alt+Enter`
-retain the original clipboard value and existing history-index actions.
+Classification makes no network requests. Copy, paste, and edit retain the original clipboard value.
 
 ### Link favicons
+
+A whole Markdown link such as `[Guide](https://example.org/docs)` uses the
+label as its name when first saved to a list or pinned. Copy and paste keep
+the Markdown, while `Alt+Enter` and *Open in browser* use the URL. A bare
+domain in a Markdown link opens with `https://`. The 8,192-code-unit limit
+includes that prefix.
 
 Link rows show the site's favicon on their round avatar, and the preview card
 shows it larger next to the host. Until it loads, or when a site has none, the
@@ -217,7 +222,9 @@ stock helper's; delete them when you no longer need them.
 Press `F2`, or choose *Rename pin…* in Actions, to name a pin: the title becomes a
 field with the current title selected. `Enter` saves, `Escape` cancels, and an empty
 name (or the default title) restores the default. Names are a single line of at most
-120 characters, and search matches them as well as the content. *Pin with name…*
+120 characters, and search matches them as well as the content. A named pin or
+list item shows its name above the preview, including in expanded view. Click
+the preview title to rename it. *Pin with name…*
 pins an entry and opens the field at once. `Ctrl+P` on a pinned row unpins it;
 `Delete` asks first, then unpins and also removes the entry's history copy when
 history can be written.
@@ -225,15 +232,26 @@ history can be written.
 ## Lists
 
 Save entries together in named lists. Once a list exists, the caption above the
-results shows the Clipboard tab, the lists in creation order, and a `+` tab for
-creating a list. Click a tab or cycle with `Tab` / `Shift+Tab`. Opening the
-overlay always starts on Clipboard. Switching tabs keeps the query and type filter.
+results shows Clipboard followed by the lists in their saved order. New lists
+appear at the end. Click `+` to create one. Click a tab or cycle with `Tab` /
+`Shift+Tab`. Opening the overlay always starts on Clipboard. Switching tabs
+keeps the query and type filter.
+
+Press `Ctrl+Shift+L`, choose *All lists…* in Actions, or click the folder after
+`+` to see Clipboard and every list with their item counts. The check marks the
+current tab. Type to find a tab, then press `Enter` or click to open it. With
+the search field empty, `Alt+Up` / `Alt+Down` or `Alt+K` / `Alt+J` moves
+the highlighted list one tab at a time. `F2` renames a list and `Delete` asks
+before deleting it. Both return to the same search. Choose *New list…* or type
+a new name and choose *Create* to open a new empty list.
 
 ![The Work list tab with a saved image, link, color, and text, and the selected image's Work and Design list chips](preview-lists.png)
 
 Press `Ctrl+L` on an entry or in its expanded preview to open *Save to list*.
 Type to fuzzy-match a list. A check marks each current membership. `Enter`
-toggles the selected list and closes the picker. `Shift+Enter` toggles and keeps
+adds the entry and opens the list with the item selected if it matches the
+current search and filter. On a checked list, `Enter` removes the entry and
+closes the picker. `Shift+Enter` toggles and keeps
 it open. Removing the last list of an unpinned item means it is no longer saved:
 on the Clipboard tab the picker stays open on the entry's history copy if there
 is one, and otherwise it closes. To move an item between lists, add the new list
@@ -297,7 +315,8 @@ The menu shows only applicable actions:
   name…*. Saved rows offer *Rename…* or *Rename pin…* (`F2`).
 - **Lists:** *Save to list…* (`Ctrl+L`) changes an entry's memberships. Clipboard
   offers *New list…*. Inside a list, use *Rename list…*, *Remove from* the list
-  (for example *Remove from Work*), or *Delete list…*.
+  (for example *Remove from Work*), or *Delete list…*. Every tab offers
+  *All lists…* (`Ctrl+Shift+L`), including when no entry is selected.
 - **Text:** trim lines or trailing whitespace, remove leading tabs, dedent, join
   lines, remove empty or duplicate lines, sort ascending or descending, and change
   case. Sorting is stable, case-insensitive, and lexicographic, not numeric.
@@ -358,12 +377,15 @@ normal cleanup; ordinary closing of the clipboard window remains safe.
 | `Page Up` / `Page Down`, `Home` / `End` | Move through history |
 | `Enter` | Paste the selected entry |
 | `Shift+Enter` | Copy without pasting |
-| `Alt+Enter` | Open with Omarchy's clipboard opener |
+| `Alt+Enter` | Open the selected entry |
 | `Ctrl+Space` | Open or close the expanded preview |
 | `Ctrl+.` | Open or close the searchable actions menu |
 | `Ctrl+E` | Edit the selected text entry |
 | `Ctrl+P` | Pin or unpin the selected entry |
 | `Ctrl+L` | Open or close the Save to list picker |
+| `Ctrl+Shift+L` | Open or close All lists |
+| `Alt+Up` / `Alt+Down`, `Alt+K` / `Alt+J` | In All lists, move the highlighted list earlier / later |
+| `F2` / `Delete` | In All lists, rename / delete the highlighted list |
 | `Tab` / `Shift+Tab` | Switch to the next / previous tab when lists exist |
 | `F2` | Rename the selected saved item |
 | `Ctrl+1` / `2` / `3` / `4` / `5` | Show all / text / links / images / colors |

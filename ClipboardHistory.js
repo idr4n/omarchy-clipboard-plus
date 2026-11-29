@@ -559,6 +559,41 @@ function linkDomain(text) {
   return domain ? domain[1].toLowerCase() : ""
 }
 
+// A whole-entry inline link on one line. The label's brackets balance (a backslash
+// escapes the next character) and the label holds no link of its own; the URL's
+// parentheses balance and its closing parenthesis ends the entry.
+function markdownLink(text) {
+  if (typeof text !== "string") return null
+  var value = text.trim()
+  if (value.charAt(0) !== "[" || /[\n\v\f\r\u0085\u2028\u2029]/.test(value)) return null
+  var depth = 1
+  var i
+  for (i = 1; i < value.length; i++) {
+    var c = value.charAt(i)
+    if (c === "\\") i++
+    else if (c === "[") depth++
+    else if (c === "]") {
+      if (--depth === 0) break
+      if (value.charAt(i + 1) === "(") return null
+    }
+  }
+  if (depth !== 0 || value.charAt(i + 1) !== "(") return null
+  var label = value.slice(1, i).replace(/\\([!-\/:-@\[-`{-~])/g, "$1").trim()
+  if (!label) return null
+
+  var start = i + 2
+  depth = 1
+  for (i = start; i < value.length; i++) {
+    if (value[i] === "(") depth++
+    else if (value[i] === ")" && --depth === 0) break
+  }
+  if (i !== value.length - 1) return null
+  var url = value.slice(start, i)
+  if (url !== url.trim() || !linkDomain(url)) return null
+  var target = /^https?:\/\//.test(url) ? url : "https://" + url
+  return linkDomain(target) ? { label: label, url: url, target: target } : null
+}
+
 // Link favicons (docs/clipboard-layout-pins/spec.md, slice 3). ClipboardFavicon.py
 // applies the same host rules again; these keep ineligible rows from ever queuing a
 // request. Special-use suffixes are single labels; `.home.arpa` is covered by `arpa`.
@@ -735,7 +770,10 @@ function prepareEntryRow(normalized, index) {
   var isOversized = entry.type === "text" && entry.oversized === true
   var isImageFile = isFile && allPaths.length === 1 && isImagePath(paths[0])
   var color = entry.type === "text" && !isOversized ? String(entry.color || "") : ""
-  var domain = !isImage && !isOversized && !isFile && !color ? linkDomain(normalized.text) : ""
+  var linkText = !isImage && !isOversized && !isFile && !color ? normalized.text : ""
+  var markdown = markdownLink(linkText)
+  if (markdown) linkText = markdown.url
+  var domain = linkDomain(linkText)
 
   var previewPath = isImage ? String(entry.path || "") : (isImageFile ? paths[0] : "")
   var wordCount = null
@@ -772,7 +810,8 @@ function prepareEntryRow(normalized, index) {
     fileCount: allPaths.length,
     directory: directory.slice(0, displayTextLimit),
     linkDomain: domain,
-    faviconHost: domain ? faviconHost(normalized.text) : "",
+    linkUrl: markdown ? markdown.target : "",
+    faviconHost: domain ? faviconHost(linkText) : "",
     matchKeys: entryMatchKeys(normalized),
     stored: false,
     itemId: "",
@@ -1532,6 +1571,14 @@ function dropUnreferencedFromStore(items, pinned, lists) {
   return kept
 }
 
+// Only newly created items infer a name. Reloading or reusing an unnamed
+// saved item must preserve the user's choice to clear it.
+function newItemName(item) {
+  if (item.name) return item.name
+  var link = markdownLink(item.entry.text)
+  return link ? normalizePinName(link.label) : ""
+}
+
 // Newest first. Oversized placeholders cannot be pinned: their payload is not retained.
 function pinEntry(store, entry, options) {
   var current = validateInMemoryStore(store)
@@ -1573,7 +1620,7 @@ function pinEntry(store, entry, options) {
   var item = {
     id: itemId,
     entry: fields.item.entry,
-    name: fields.item.name,
+    name: newItemName(fields.item),
     savedAt: fields.item.savedAt
   }
   if (fields.item.sourcePath) item.sourcePath = fields.item.sourcePath
@@ -1695,6 +1742,35 @@ function createList(store, name, options) {
     },
     listId: listId
   }
+}
+
+// Only the list array changes. Reject stale, incomplete, or duplicate ids.
+function setListOrder(store, orderedIds) {
+  var current = validateInMemoryStore(store)
+  if (current.status !== "ok") return { status: current.status, store: store }
+  var lists = current.store.lists
+  if (!Array.isArray(orderedIds) || orderedIds.length !== lists.length)
+    return { status: "invalid", store: store }
+  var remaining = Object.create(null)
+  for (var i = 0; i < lists.length; i++) remaining[lists[i].id] = lists[i]
+  var ordered = []
+  for (var j = 0; j < orderedIds.length; j++) {
+    var id = orderedIds[j]
+    if (typeof id !== "string" || !remaining[id]) return { status: "invalid", store: store }
+    ordered.push(remaining[id])
+    delete remaining[id]
+  }
+  return { status: "ok", store: { items: current.store.items, pinned: current.store.pinned, lists: ordered } }
+}
+
+function movedListOrder(ids, listId, delta) {
+  var from = ids.indexOf(listId)
+  var to = from + delta
+  if ((delta !== -1 && delta !== 1) || from < 0 || to < 0 || to >= ids.length) return ids
+  var moved = ids.slice()
+  moved[from] = ids[to]
+  moved[to] = listId
+  return moved
 }
 
 function renameList(store, listId, name) {
@@ -1851,7 +1927,7 @@ function addEntryToList(store, listId, entry, options) {
   var item = {
     id: itemId,
     entry: fields.item.entry,
-    name: fields.item.name,
+    name: newItemName(fields.item),
     savedAt: fields.item.savedAt
   }
   if (fields.item.sourcePath) item.sourcePath = fields.item.sourcePath
@@ -2216,7 +2292,7 @@ function listErrorMessage(status, listName) {
   return "Could not update lists"
 }
 
-function listPickerRows(store, itemId, query) {
+function listPickerRows(store, itemId, query, revealListId) {
   var lists = store && typeof store === "object" && Array.isArray(store.lists) ? store.lists : []
   var id = typeof itemId === "string" ? itemId : ""
   var rawQuery = typeof query === "string" ? query : ""
@@ -2239,7 +2315,7 @@ function listPickerRows(store, itemId, query) {
         break
       }
     }
-    if (!matched) continue
+    if (!matched && !(revealListId && list.id === revealListId)) continue
     var items = Array.isArray(list.items) ? list.items : []
     rows.push({
       listId: typeof list.id === "string" ? list.id : "",
@@ -2253,6 +2329,22 @@ function listPickerRows(store, itemId, query) {
     rows: rows,
     createName: candidate && !exactMatch ? candidate : ""
   }
+}
+
+function allListsRows(store, query, historyCount, activeId, revealListId) {
+  var picker = listPickerRows(store, "", query, revealListId)
+  var rows = picker.rows.map(function(row) {
+    return { kind: "list", listId: row.listId, label: row.name, count: row.count, checked: row.listId === activeId }
+  })
+  var candidate = normalizeListName(query)
+  var terms = candidate.toLowerCase().split(/\s+/)
+  if (terms.every(function(term) { return actionTextMatches("clipboard", term) }))
+    rows.unshift({ kind: "list", listId: "", label: "Clipboard", count: historyCount, checked: !activeId })
+  if (picker.createName)
+    rows.push({ kind: "create", label: "Create “" + picker.createName + "”" })
+  else if (!candidate)
+    rows.push({ kind: "new", label: "New list…" })
+  return rows
 }
 
 function actionTextMatches(text, term) {
@@ -2503,6 +2595,9 @@ if (typeof module !== "undefined") {
     itemListNames: itemListNames,
     listItems: listItems,
     listPickerRows: listPickerRows,
+    allListsRows: allListsRows,
+    movedListOrder: movedListOrder,
+    setListOrder: setListOrder,
     membershipChipLabels: membershipChipLabels,
     deleteListMessage: deleteListMessage,
     listErrorMessage: listErrorMessage,
@@ -2523,6 +2618,7 @@ if (typeof module !== "undefined") {
     previewCaption: previewCaption,
     entryText: entryText,
     textPreview: textPreview,
+    markdownLink: markdownLink,
     faviconHostName: faviconHostName,
     faviconHost: faviconHost,
     faviconDirectory: faviconDirectory,

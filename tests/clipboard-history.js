@@ -337,6 +337,55 @@ const boundedLink = "https://example.com/".padEnd(8192, "a");
 const boundedLinkRows = history.prepareRows(parsedEntries([boundedLink, boundedLink + "a"]));
 assert.deepEqual(history.displayRows(boundedLinkRows, "", 50, "links").map((row) => row.index), [0]);
 
+// Whole-entry Markdown links keep the original payload and the exact open target.
+const markdownUrl = "https://EXAMPLE.org/wiki/Foo_(bar)#Top";
+const markdownText = "  [  A guide · 資料  ](" + markdownUrl + ")\n";
+assert.deepEqual(history.markdownLink(markdownText), { label: "A guide · 資料", url: markdownUrl, target: markdownUrl });
+const markdownEntries = parsedEntries([markdownText]);
+const markdownRow = history.prepareRows(markdownEntries)[0];
+assert.equal(markdownRow.entryType, "link");
+assert.equal(markdownRow.linkUrl, markdownUrl);
+assert.equal(markdownRow.linkDomain, "example.org");
+assert.equal(markdownRow.faviconHost, "example.org");
+assert.equal(history.entryText(markdownEntries, 0), markdownText);
+for (const query of ["A guide", "Foo_(bar)"]) {
+  assert.equal(history.displayRows([markdownRow], query, 5, "links").length, 1);
+}
+for (const [label, url, target] of [
+  ["Read [more]", "https://example.org/a", "https://example.org/a"],
+  ["Foo", "https://en.wikipedia.org/wiki/Foo_(bar)", "https://en.wikipedia.org/wiki/Foo_(bar)"],
+  ["x", "example.com/p", "https://example.com/p"],
+  ["x", "outer.example/go?next=https://inner.example/x", "https://outer.example/go?next=https://inner.example/x"],
+]) {
+  assert.deepEqual(history.markdownLink("[" + label + "](" + url + ")"), { label, url, target });
+}
+// Escaped brackets stay in the label without their backslashes.
+assert.deepEqual(history.markdownLink("[Stage \\] done](https://example.org/run)"),
+  { label: "Stage ] done", url: "https://example.org/run", target: "https://example.org/run" });
+assert.deepEqual(history.markdownLink("[\\[draft\\] notes](https://example.org/n)"),
+  { label: "[draft] notes", url: "https://example.org/n", target: "https://example.org/n" });
+for (const url of ["example.org/docs", "https://example.org:8443/", "https://user@example.org/"]) {
+  const row = history.prepareRows(parsedEntries(["[Site](" + url + ")"]))[0];
+  assert.equal(row.linkUrl, url === "example.org/docs" ? "https://example.org/docs" : url);
+  assert.equal(row.faviconHost, "");
+}
+for (const text of [
+  "see [A](https://example.org)", "[A](https://example.org) later",
+  "[A](https://example.org/) [B](example.net)", "[A](https://example.org/)[B](example.net)",
+  "[A](https://example.org/),[B](example.net)", "![A](example.org)", "[A][id]", "[  ](example.org)", "[A\nB](example.org)",
+  "[A\u2028B](example.org)", "[A]( example.org)", "[A](example.org )",
+  "[A](file:///tmp/x)", "[A](https://example.org/\u0000)", "[A](<example.org>)",
+  "[Read](https://example.org/a)tail)", "[a](https://x.com)[b](https://y.com)",
+  "![alt](https://x.com/a.png)", "[a]b](https://x.com)", "[a](https://x.com/a(b)",
+  "[x](javascript:alert(1))", "[x](file:///etc/passwd)", "[x](" + "example.com/".padEnd(8185, "a") + ")",
+  "[[One](https://example.net) [Two](https://example.org)](https://example.com)",
+  "[See [One](https://example.net)](https://example.com)", "[A](https://example.org/a\u0085b)",
+  "[A](https://example.org/a\rb)", "[Stage \\](https://example.org/run)",
+]) {
+  assert.equal(history.markdownLink(text), null, text);
+  assert.equal(history.prepareRows(parsedEntries([text]))[0].entryType, "text", text);
+}
+
 // Favicons: only explicit http(s) URLs to an eligible DNS name on the default port
 // or :443/:80. Bare domains, IP literals, user information, single labels, and
 // special-use suffixes never queue a request.
@@ -915,6 +964,23 @@ function deepFreeze(value) {
   assert.equal(history.listNameStatus(namedStore, "  WORK\nITEMS "), "name-taken");
   assert.equal(history.listNameStatus(namedStore, "work items", "lwork"), "ok");
   assert.equal(history.listNameStatus(namedStore, "work items", "lother"), "name-taken");
+}
+
+{
+  const label = "A".repeat(130);
+  const entry = "[" + label + "](https://example.org)";
+  const empty = history.createList(history.emptyStore(), "Work", { createdAt: savedAt, id: "lwork" }).store;
+  const pinned = history.pinEntry(empty, entry, { savedAt });
+  const listed = history.addEntryToList(empty, "lwork", entry, { savedAt });
+  for (const result of [pinned, listed]) {
+    assert.equal(result.store.items[0].name, label.slice(0, 120));
+    assert.equal(result.store.items[0].entry.text, entry);
+  }
+  assert.equal(history.pinEntry(empty, entry, { savedAt, name: "" }).store.items[0].name, label.slice(0, 120));
+  const cleared = history.renameItem(listed.store, listed.itemId, "").store;
+  assert.equal(history.pinEntry(cleared, entry, { savedAt }).store.items[0].name, "");
+  const named = history.pinEntry(empty, entry, { savedAt, name: "Custom" });
+  assert.equal(history.addEntryToList(named.store, "lwork", entry, { savedAt }).store.items[0].name, "Custom");
 }
 
 // Pinning on the v2 store: newest first, name normalization, match keys, limits, and compatibility with pin helpers.
@@ -1869,6 +1935,35 @@ assert.equal(history.tabCountLabel(undefined, undefined), "0");
   pickerStore = history.addEntryToList(pickerStore, "lwork", "beta item", { savedAt, id: "ib" }).store;
   pickerStore = history.addItemToList(pickerStore, "ldes", "ia").store;
   deepFreeze(pickerStore);
+
+  const ids = Object.freeze(["lwork", "lssh", "ldes"]);
+  assert.deepEqual(history.movedListOrder(ids, "lssh", -1), ["lssh", "lwork", "ldes"]);
+  const moved = history.movedListOrder(ids, "lssh", 1);
+  assert.deepEqual(moved, ["lwork", "ldes", "lssh"]);
+  for (const [id, delta] of [["lwork", -1], ["ldes", 1], ["", 1], ["missing", -1], ["lssh", 2]])
+    assert.deepEqual(history.movedListOrder(ids, id, delta), ids);
+  for (const invalid of [null, "ids", [], ids.slice(1), ids.concat("extra"),
+    ["lssh", "lssh", "lwork"], ["missing", "lssh", "ldes"], ["lwork", "lssh", ["ldes"]]])
+    assert.deepEqual(history.setListOrder(pickerStore, invalid), { status: "invalid", store: pickerStore });
+  const ordered = history.setListOrder(pickerStore, moved);
+  assert.equal(ordered.status, "ok");
+  assert.deepEqual(ordered.store, { ...pickerStore, lists: moved.map(id => history.findList(pickerStore, id)) });
+  assert.deepEqual(history.allListsRows(ordered.store, "", 17, "ldes"), [
+    { kind: "list", listId: "", label: "Clipboard", count: 17, checked: false },
+    { kind: "list", listId: "lwork", label: "Work", count: 2, checked: false },
+    { kind: "list", listId: "ldes", label: "Design Tokens", count: 1, checked: true },
+    { kind: "list", listId: "lssh", label: "SSH Keys", count: 0, checked: false },
+    { kind: "new", label: "New list…" },
+  ]);
+  const overviewLabels = query => history.allListsRows(pickerStore, query, 0).map(row => row.label);
+  assert.deepEqual(overviewLabels(" clbd "), ["Clipboard", "Create “clbd”"]);
+  assert.deepEqual(overviewLabels(" SH ky "), ["SSH Keys", "Create “SH ky”"]);
+  assert.deepEqual(overviewLabels(" WORK "), ["Work"]);
+  assert.deepEqual(history.allListsRows(pickerStore, "wk", 0, "", "lssh").map(row => row.label),
+    ["Work", "SSH Keys", "Create “wk”"]);
+  assert.deepEqual(history.allListsRows(history.emptyStore(), "", 0), [
+    { kind: "list", listId: "", label: "Clipboard", count: 0, checked: true }, { kind: "new", label: "New list…" },
+  ]);
 
   // Creation order, item counts, and checked status.
   assert.deepEqual(history.listPickerRows(pickerStore, "ia", ""), {

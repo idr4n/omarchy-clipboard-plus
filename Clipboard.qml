@@ -50,6 +50,14 @@ Item {
   property var store: ClipboardHistory.emptyStore()
   readonly property var pins: ClipboardHistory.storePins(root.store)
   readonly property bool hasLists: root.store.lists.length > 0
+  // The store holds the last confirmed data. Tabs and the overview also show queued moves.
+  property var pendingListOrder: null
+  property bool listOrderWriting: false
+  property int pinsReadPickerGeneration: -1
+  readonly property var tabLists: root.pendingListOrder
+    ? root.pendingListOrder.map(function(id) { return ClipboardHistory.findList(root.store, id) })
+    : root.store.lists
+  onTabListsChanged: Qt.callLater(root.ensureActiveTabVisible)
   property string activeListId: ""
   readonly property var activeList: ClipboardHistory.findList(root.store, root.activeListId)
   readonly property var preparedList: root.activeList
@@ -132,6 +140,10 @@ Item {
   property int listPickerHistoryIndex: -1
   property var listPickerEntry: null
   property string listPickerImageSuffix: ""
+  // Present only while Rename or Delete belongs to the overview.
+  property var listPickerReturn: null
+  // A rename can stop matching the old query. Keep the target visible until the next edit.
+  property string listPickerRevealedId: ""
   property string listPickerListId: ""
   readonly property var listPickerRenameTarget: root.listPickerOpen && root.listPickerMode === "rename"
     ? ClipboardHistory.findList(root.store, root.listPickerListId)
@@ -180,11 +192,12 @@ Item {
   property var externalContext: null
   property var externalJob: null
 
-  onHistoryChanged: root.invalidateEntryActions()
-  onHistoryReadPendingChanged: if (root.historyReadPending) root.invalidateEntryActions()
-  onHistoryReadInFlightChanged: if (root.historyReadInFlight) root.invalidateEntryActions()
-  onHistoryWritePendingChanged: if (root.historyWritePending) root.invalidateEntryActions()
+  onHistoryChanged: root.invalidateHistoryActions()
+  onHistoryReadPendingChanged: if (root.historyReadPending) root.invalidateHistoryActions()
+  onHistoryReadInFlightChanged: if (root.historyReadInFlight) root.invalidateHistoryActions()
+  onHistoryWritePendingChanged: if (root.historyWritePending) root.invalidateHistoryActions()
   onOpenedChanged: if (!root.opened) {
+    root.listPickerReturn = null
     root.stopFavicons()
     root.cancelRename(false)
     root.closeActions(false)
@@ -195,6 +208,7 @@ Item {
   onClearConfirmOpenChanged: if (root.clearConfirmOpen) {
     root.closeActions(false)
     root.closeListPicker(false)
+    keyCatcher.forceActiveFocus()
   }
   onMatchingActionsChanged: {
     root.actionsSelectedIndex = 0
@@ -203,6 +217,7 @@ Item {
     })
   }
   onListPickerQueryChanged: {
+    root.listPickerRevealedId = ""
     if (listPickerSearch.text !== root.listPickerQuery) listPickerSearch.text = root.listPickerQuery
     root.listPickerSelectedIndex = 0
     Qt.callLater(function() {
@@ -366,6 +381,37 @@ Item {
     }
   }
 
+  component TabButton: Rectangle {
+    id: tabButton
+    required property string iconName
+    signal clicked()
+    implicitWidth: Math.max(root.countHeaderHeight, buttonIcon.width + Style.space(12))
+    implicitHeight: root.countHeaderHeight
+    height: parent.height
+    radius: Math.min(height / 2, root.innerRadius)
+    color: buttonMouse.containsMouse
+      ? Style.hoverFillFor(root.foreground, root.selectedText)
+      : "transparent"
+
+    HugeIcon {
+      id: buttonIcon
+      anchors.centerIn: parent
+      width: Style.font.caption + Style.space(2)
+      height: width
+      name: tabButton.iconName
+      color: root.foreground
+      opacity: buttonMouse.containsMouse ? 0.9 : 0.55
+    }
+
+    MouseArea {
+      id: buttonMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: tabButton.clicked()
+    }
+  }
+
   component TabChip: Rectangle {
     id: tab
     property string listId: ""
@@ -487,10 +533,58 @@ Item {
     }
   }
 
+  component SavedItemTitle: Item {
+    id: heading
+    required property string itemName
+    visible: itemName.length > 0
+    height: visible ? titleText.implicitHeight + Style.space(12) + divider.height : 0
+
+    Rectangle {
+      anchors.fill: titleMouse
+      radius: root.innerRadius
+      color: titleMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.selectedText) : "transparent"
+    }
+
+    Text {
+      id: titleText
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: titleMouse.verticalCenter
+      text: heading.itemName
+      textFormat: Text.PlainText
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.title
+      font.bold: true
+      elide: Text.ElideRight
+    }
+
+    MouseArea {
+      id: titleMouse
+      anchors.fill: parent
+      anchors.bottomMargin: divider.height
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        if (root.renaming) root.restoreFocus()
+        else root.startRename()
+      }
+    }
+
+    Rectangle {
+      id: divider
+      anchors.bottom: parent.bottom
+      width: parent.width
+      height: Style.normalBorderWidth
+      color: root.border
+    }
+  }
+
   component ColorPreview: Column {
     property var value: null
     property real swatchSize: Style.space(170)
     property real hexFontSize: Style.font.heading
+    readonly property real labelHeight: hexLabel.implicitHeight + rgbLabel.implicitHeight + hslLabel.implicitHeight + spacing * 3
     spacing: Style.space(12)
 
     ColorSwatch {
@@ -500,6 +594,7 @@ Item {
       value: parent.value ? parent.value.swatchColor : "transparent"
     }
     Text {
+      id: hexLabel
       anchors.horizontalCenter: parent.horizontalCenter
       text: parent.value ? parent.value.colorHex : ""
       textFormat: Text.PlainText
@@ -509,6 +604,7 @@ Item {
       font.bold: true
     }
     Text {
+      id: rgbLabel
       anchors.horizontalCenter: parent.horizontalCenter
       text: parent.value ? parent.value.colorRgb : ""
       textFormat: Text.PlainText
@@ -517,6 +613,7 @@ Item {
       font.pixelSize: Style.font.caption
     }
     Text {
+      id: hslLabel
       anchors.horizontalCenter: parent.horizontalCenter
       text: parent.value ? parent.value.colorHsl : ""
       textFormat: Text.PlainText
@@ -782,8 +879,10 @@ Item {
     root.confirmListId = ""
     root.confirmListName = ""
     root.disarmPointer()
-    if (refocus === undefined || refocus)
-      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    var cursor = root.listPickerReturn
+    root.listPickerReturn = null
+    if (refocus !== false && cursor) root.openAllLists(cursor)
+    else if (refocus !== false) Qt.callLater(root.restoreFocus)
   }
 
   function confirmClearHistory() {
@@ -811,6 +910,7 @@ Item {
     if (root.confirmKind === "list-delete") {
       var deleteListId = root.confirmListId
       var deleteListName = root.confirmListName
+      if (root.pinsActionBlocked()) return
       root.cancelClearHistory()
       root.confirmDeleteList(deleteListId, deleteListName)
       return
@@ -977,6 +1077,7 @@ Item {
         entryType: row.entryType,
         fullText: row.fullText,
         previewText: row.previewText,
+        name: row.name || "",
         title: row.name || row.previewText,
         subtitle: root.rowSubtitle(row) + (section === "lists" ? " · " + row.listLabel : ""),
         listLabel: row.listLabel || "",
@@ -986,6 +1087,7 @@ Item {
         colorRgb: color ? color.rgb : "",
         colorHsl: color ? color.hsl : "",
         linkDomain: row.linkDomain || "",
+        linkUrl: row.linkUrl || "",
         faviconHost: row.faviconHost || "",
         path: row.path,
         mime: row.mime,
@@ -1078,7 +1180,7 @@ Item {
 
   function activeListIndex() {
     if (!root.activeListId) return -1
-    var lists = root.store.lists
+    var lists = root.tabLists
     for (var i = 0; i < lists.length; i++) {
       if (lists[i].id === root.activeListId) return i
     }
@@ -1123,7 +1225,7 @@ Item {
   }
 
   function cycleTab(delta) {
-    var lists = root.store.lists
+    var lists = root.tabLists
     if (lists.length === 0) return
     var step = Number(delta) || 0
     if (step === 0) return
@@ -1199,6 +1301,10 @@ Item {
     }
     if (root.historyActionBlocked()) return
     if (!row) return
+    if (row.linkUrl) {
+      root.useText(row.linkUrl, "open")
+      return
+    }
     root.opened = false
     Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
   }
@@ -1227,13 +1333,17 @@ Item {
     }
     if (typeof entry.text !== "string" || entry.text.length === 0
         || entry.text.length > ClipboardHistory.maxEntryTextLength) return
+    root.useText(mode === "open" && row.linkUrl ? row.linkUrl : entry.text, mode)
+  }
+
+  function useText(text, mode) {
     root.opened = false
     var operation = mode === "open" ? "open-text" : "paste-text"
     var operands = mode === "open" ? [] : [mode === "copy" ? "copy" : "paste"]
-    root.runWorkerJob(operation, operands, entry.text, function(exitCode, output, errors) {
+    root.runWorkerJob(operation, operands, text, function(exitCode, output, errors) {
       // The overlay has usually closed by now: the error stays for the next open.
       if (exitCode !== 0 || output !== "ok\n")
-        root.reportPinError(root.jobError("Could not use the pinned entry", exitCode, errors))
+        root.reportPinError(root.jobError("Could not use the clipboard entry", exitCode, errors))
     })
   }
 
@@ -1257,7 +1367,14 @@ Item {
     footerNoticeTimer.stop()
   }
 
+  function invalidateHistoryActions() {
+    // Only Save to list has an entry snapshot. A list confirmation also keeps its return cursor.
+    var entryPicker = root.listPickerOpen && root.listPickerMode === "save"
+    root.invalidateEntryActions(entryPicker ? undefined : root.listPickerGeneration)
+  }
+
   function invalidateEntryActions(keepListPickerGeneration) {
+    if (keepListPickerGeneration !== root.listPickerGeneration) root.listPickerReturn = null
     if (root.actionsOpen && !root.actionsFromEditor) root.closeActions()
     if (root.listPickerOpen
         && (keepListPickerGeneration === undefined || keepListPickerGeneration !== root.listPickerGeneration))
@@ -1270,6 +1387,14 @@ Item {
 
   function isListPickerShortcut(event) {
     return event.key === Qt.Key_L && event.modifiers === Qt.ControlModifier
+  }
+
+  function isAllListsShortcut(event) {
+    return event.key === Qt.Key_L && event.modifiers === (Qt.ControlModifier | Qt.ShiftModifier)
+  }
+
+  function pickerCloseShortcut(event) {
+    return root.listPickerMode === "lists" ? root.isAllListsShortcut(event) : root.isListPickerShortcut(event)
   }
 
   function toggleActions() {
@@ -1291,18 +1416,19 @@ Item {
         { id: "copy", label: "Copy edited text", aliases: ["copy only"], shortcut: "Ctrl+Shift+Enter" }
       ].concat(root.textActions)
     } else {
+      var allListsAction = { id: "all-lists", label: "All lists…", aliases: ["manage lists tab order"],
+        shortcut: "Ctrl+Shift+L", listCommand: true }
       var activeList = root.activeList
       var row = root.selectedRow()
       if (!row) {
-        if (!activeList && root.pinsStatus !== "ok") return
         catalog = activeList
           ? [
               { id: "rename-list", label: "Rename list…", aliases: ["name title list"], listCommand: true },
               { id: "delete-list", label: "Delete list…", aliases: ["remove list"], destructive: true, listCommand: true }
             ]
-          : [
-              { id: "new-list", label: "New list…", aliases: ["create add list"], listCommand: true }
-            ]
+          : (root.pinsStatus === "ok"
+            ? [{ id: "new-list", label: "New list…", aliases: ["create add list"], listCommand: true }] : [])
+        catalog.push(allListsAction)
       } else {
         if (row.stored) {
           if (!root.storedItem(row.itemId)) return
@@ -1374,6 +1500,7 @@ Item {
           // Copied file URIs can be edited as text, but are not prose to transform.
           catalog.push({ id: "edit", label: "Edit text", aliases: ["modify path URI"], shortcut: "Ctrl+E" })
         }
+        catalog.push(allListsAction)
         if (activeList) {
           catalog.push({ id: "rename-list", label: "Rename list…", aliases: ["name title list"], listCommand: true })
           catalog.push({ id: "remove", label: "Remove from " + activeList.name, aliases: ["delete remove list"], shortcut: "Delete", destructive: true })
@@ -1447,7 +1574,7 @@ Item {
       }
     } else if (selectedAction.listCommand) {
       if (root.activeListId !== targetListId
-          || (action !== "new-list" && !ClipboardHistory.findList(root.store, targetListId))) {
+          || ((action === "rename-list" || action === "delete-list") && !ClipboardHistory.findList(root.store, targetListId))) {
         root.closeActions()
         return
       }
@@ -1467,6 +1594,8 @@ Item {
       root.transformEditorText(action, fromEditor ? root.editorAcceptedText : root.rowText(row))
     } else if (fromEditor) {
       if (action === "paste" || action === "copy") root.finishEditing(action === "copy")
+    } else if (action === "all-lists") {
+      root.openAllLists()
     } else if (action === "new-list") {
       root.openListPickerCreate()
     } else if (action === "rename-list") {
@@ -1508,6 +1637,9 @@ Item {
 
   function buildListPickerRows() {
     if (!root.listPickerOpen || root.listPickerMode === "rename") return []
+    if (root.listPickerMode === "lists")
+      return ClipboardHistory.allListsRows({ lists: root.tabLists }, root.listPickerQuery, root.history.length,
+        root.activeListId, root.listPickerRevealedId)
     if (root.listPickerMode === "create") {
       var createCandidate = ClipboardHistory.normalizeListName(root.listPickerQuery)
       if (!createCandidate) return []
@@ -1544,6 +1676,82 @@ Item {
       })
     }
     return rows
+  }
+
+  function openAllLists(cursor) {
+    if (!root.opened || root.clearConfirmOpen || root.externalBusy || root.editorOpen) return
+    root.cancelRename(false)
+    root.closeActions(false)
+    root.listPickerGeneration++
+    root.listPickerMode = "lists"
+    root.listPickerQuery = cursor ? cursor.query : ""
+    root.listPickerRevealedId = cursor ? cursor.listId : ""
+    root.listPickerOpen = true
+    root.highlightOverviewList(cursor ? cursor.listId : root.activeListId, cursor ? cursor.index : 0)
+    root.disarmPointer()
+    Qt.callLater(function() {
+      if (root.listPickerOpen && root.listPickerMode === "lists") {
+        listPickerSearch.forceActiveFocus()
+        root.positionListPickerAtSelected()
+      }
+    })
+  }
+
+  function highlightOverviewList(listId, fallback) {
+    var rows = root.listPickerDisplayRows
+    var index = rows.findIndex(function(row) { return row.kind === "list" && row.listId === listId })
+    root.listPickerSelectedIndex = index >= 0 ? index : Math.max(0, Math.min(fallback, rows.length - 1))
+  }
+
+  function manageOverviewList(remove) {
+    var index = root.listPickerSelectedIndex
+    var row = root.listPickerDisplayRows[index]
+    if (!row || !row.listId) return
+    var cursor = { query: root.listPickerQuery, listId: row.listId, index: index }
+    if (remove) root.requestDeleteList(row.listId)
+    else root.openListPickerRename(row.listId)
+    if (root.clearConfirmOpen || root.listPickerMode === "rename") root.listPickerReturn = cursor
+  }
+
+  function dismissListPicker() {
+    var cursor = root.listPickerReturn
+    root.closeListPicker()
+    if (cursor) root.openAllLists(cursor)
+  }
+
+  function moveOverviewList(delta) {
+    // A repeated key during the re-read after a failed write keeps that write's error.
+    if (root.pinsReadInFlight && root.pinActionError && !root.pinActionErrorIsState) return
+    if (root.pinsStatus !== "ok" && root.pinsActionBlocked()) return
+    var row = root.listPickerDisplayRows[root.listPickerSelectedIndex]
+    if (!row || !row.listId) return
+    if (root.listPickerQuery.length) {
+      root.showFooterNotice("Clear the search to reorder lists")
+      return
+    }
+    var ids = root.tabLists.map(function(list) { return list.id })
+    var moved = ClipboardHistory.movedListOrder(ids, row.listId, delta)
+    if (moved === ids || root.pinsActionBlocked(true)) return
+    root.pendingListOrder = moved
+    root.highlightOverviewList(row.listId, root.listPickerSelectedIndex)
+    root.positionListPickerAtSelected()
+    root.savePendingListOrder()
+  }
+
+  function savePendingListOrder() {
+    if (root.listOrderWriting || !root.pendingListOrder) return
+    var ids = root.pendingListOrder
+    if (root.store.lists.every(function(list, i) { return list.id === ids[i] })) {
+      root.pendingListOrder = null
+      return
+    }
+    var ordered = ClipboardHistory.setListOrder(root.store, ids)
+    if (ordered.status !== "ok") {
+      root.pendingListOrder = null
+      root.reportPinError(ClipboardHistory.listErrorMessage(ordered.status))
+      return
+    }
+    root.writePins(ordered.store, root.savePendingListOrder, null, { listOperation: true, listOrder: true })
   }
 
   function openListPickerSave() {
@@ -1634,7 +1842,7 @@ Item {
     root.closeActions(false)
     var list = ClipboardHistory.findList(root.store, listId || root.activeListId)
     if (!list) return
-    if (root.pinsActionBlocked()) return
+    if (root.pinsActionBlocked(root.listPickerMode === "lists")) return
     root.clearPinActionError()
     root.listPickerGeneration++
     root.listPickerMode = "rename"
@@ -1662,6 +1870,8 @@ Item {
     if (!root.listPickerOpen) return
     root.listPickerGeneration++
     root.listPickerOpen = false
+    root.listPickerRevealedId = ""
+    root.listPickerReturn = null
     root.listPickerMode = "save"
     root.listPickerQuery = ""
     listPickerSearch.text = ""
@@ -1742,7 +1952,21 @@ Item {
   function activateListPicker(keepOpen) {
     if (!root.listPickerOpen) return
 
-    if (root.listPickerMode === "create") {
+    if (root.listPickerMode === "lists") {
+      var overviewRow = root.listPickerDisplayRows[root.listPickerSelectedIndex]
+      if (!overviewRow) return
+      if (overviewRow.kind === "list") {
+        root.closeListPicker(false)
+        root.selectTab(overviewRow.listId)
+        return
+      }
+      if (overviewRow.kind === "new") {
+        root.openListPickerCreate()
+        return
+      }
+    }
+    // Both create rows use the New list card's validation, write, and tab switch.
+    if (root.listPickerMode === "create" || root.listPickerMode === "lists") {
       if (root.pinsActionBlocked()) return
       var createName = ClipboardHistory.normalizeListName(root.listPickerQuery)
       var createdOnly = ClipboardHistory.createList(root.store, root.listPickerQuery, {
@@ -1758,9 +1982,10 @@ Item {
         return
       }
       var createdListId = createdOnly.listId
+      var createOpening = root.openGeneration
       root.closeListPicker()
       root.writePins(createdOnly.store, function() {
-        if (root.opened) root.selectTab(createdListId)
+        if (root.opened && root.openGeneration === createOpening) root.selectTab(createdListId)
       }, null, { listOperation: true, listName: createName })
       return
     }
@@ -1774,7 +1999,7 @@ Item {
       var nextListName = ClipboardHistory.normalizeListName(root.listPickerQuery)
       if (nextListName === renameTarget.name) {
         root.clearPinActionError()
-        root.closeListPicker()
+        root.dismissListPicker()
         return
       }
       if (root.pinsActionBlocked()) return
@@ -1793,8 +2018,9 @@ Item {
         root.reportPinError(ClipboardHistory.listErrorMessage(renamedSerialized.status, nextListName))
         return
       }
-      root.closeListPicker()
-      root.writePins(renamedList.store, null, null, { listOperation: true, listName: nextListName })
+      root.dismissListPicker()
+      root.writePins(renamedList.store, null, null, { listOperation: true, listName: nextListName,
+        keepListPickerGeneration: root.listPickerOpen ? root.listPickerGeneration : undefined })
       return
     }
 
@@ -1817,6 +2043,25 @@ Item {
     var submittedIndex = root.listPickerSelectedIndex
     var generation = root.listPickerGeneration
     var currentItemId = root.listPickerEffectiveItemId
+
+    var opening = root.openGeneration
+    function afterAdd(targetId, name) {
+      if (!root.opened || root.openGeneration !== opening) return
+      if (stayOpen) {
+        root.showFooterNotice(choice.kind === "create" ? "Created " + name + " and added the entry" : "Added to " + name)
+        if (root.listPickerOpen && root.listPickerGeneration === generation)
+          root.afterShiftEnterWrite(targetId, submittedQuery, submittedIndex)
+      } else {
+        // selectTab selects the first visible row. Adds prepend to the list, so that is
+        // the added item unless the query or type filter hides it.
+        root.selectTab(targetId)
+        var target = ClipboardHistory.findList(root.store, targetId)
+        var selected = root.selectedRow()
+        var addedShown = !!(target && target.items.length && selected && selected.stored
+          && selected.itemId === target.items[0])
+        root.showFooterNotice("Added to " + name + (addedShown ? " · F2 names it" : ""))
+      }
+    }
 
     if (choice.kind === "create") {
       var candidateName = choice.name
@@ -1847,9 +2092,7 @@ Item {
         }
         if (!stayOpen) root.closeListPicker()
         root.writePins(addedSaved.store, function() {
-          root.showFooterNotice("Created " + createdName + " and added the entry")
-          if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-            root.afterShiftEnterWrite(createdId, submittedQuery, submittedIndex)
+          afterAdd(createdId, createdName)
         }, null, {
           listOperation: true,
           listName: createdName,
@@ -1876,9 +2119,7 @@ Item {
         }
         if (!stayOpen) root.closeListPicker()
         root.writePins(addedText.store, function() {
-          root.showFooterNotice("Created " + createdName + " and added the entry")
-          if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-            root.afterShiftEnterWrite(createdId, submittedQuery, submittedIndex)
+          afterAdd(createdId, createdName)
         }, null, {
           listOperation: true,
           listName: createdName,
@@ -1921,9 +2162,7 @@ Item {
           }
           var finalListId = createdAfterCopy.listId
           root.writePins(addedImage.store, function() {
-            root.showFooterNotice("Created " + createdName + " and added the entry")
-            if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-              root.afterShiftEnterWrite(finalListId, submittedQuery, submittedIndex)
+            afterAdd(finalListId, createdName)
           }, function() {
             root.releasePinnedImage(copy)
           }, {
@@ -1982,9 +2221,7 @@ Item {
       }
       if (!stayOpen) root.closeListPicker()
       root.writePins(addedExisting.store, function() {
-        root.showFooterNotice("Added to " + listTitle)
-        if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-          root.afterShiftEnterWrite(listId, submittedQuery, submittedIndex)
+        afterAdd(listId, listTitle)
       }, null, {
         listOperation: true,
         listName: listTitle,
@@ -2013,9 +2250,7 @@ Item {
       }
       if (!stayOpen) root.closeListPicker()
       root.writePins(addedNew.store, function() {
-        root.showFooterNotice("Added to " + listTitle)
-        if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-          root.afterShiftEnterWrite(listId, submittedQuery, submittedIndex)
+        afterAdd(listId, listTitle)
       }, null, {
         listOperation: true,
         listName: listTitle,
@@ -2054,9 +2289,7 @@ Item {
           return
         }
         root.writePins(addedImg.store, function() {
-          root.showFooterNotice("Added to " + listTitle)
-          if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
-            root.afterShiftEnterWrite(listId, submittedQuery, submittedIndex)
+          afterAdd(listId, listTitle)
         }, function() {
           root.releasePinnedImage(copy)
         }, {
@@ -2552,7 +2785,9 @@ Item {
   // Pins are read when the overlay opens. A pins update already in flight is the
   // newer state, so it is not replaced by a read.
   // AFTERREAD, if given, runs once the read finishes, with whether it succeeded.
-  function startPinsRead(afterRead) {
+  function startPinsRead(afterRead, keepListPickerGeneration) {
+    if (keepListPickerGeneration === undefined) root.pendingListOrder = null
+    root.pinsReadPickerGeneration = keepListPickerGeneration === undefined ? -1 : keepListPickerGeneration
     if (afterRead) {
       if (root.pinsBusy) {
         afterRead(false)
@@ -2584,7 +2819,13 @@ Item {
     root.pinsStatus = result.status
     root.pinsError = result.status === "ok" ? "" : root.pinsStatusMessage(result.status)
     if (result.status === "ok") root.clearPinActionError(true)
-    root.setStore(result.status === "ok" ? result.store : ClipboardHistory.emptyStore())
+    // A recovery read keeps the list card, or the confirmation that returns to one,
+    // even when the user has since moved between them (Escape back to All lists).
+    var keepGeneration = root.pinsReadPickerGeneration
+    if (keepGeneration >= 0
+        && (root.listPickerOpen ? root.listPickerMode !== "save" : !!root.listPickerReturn))
+      keepGeneration = root.listPickerGeneration
+    root.setStore(result.store, keepGeneration)
     var callbacks = root.pinsReadCallbacks
     root.pinsReadCallbacks = []
     for (var i = 0; i < callbacks.length; i++) callbacks[i](result.status === "ok")
@@ -2592,7 +2833,11 @@ Item {
 
   // Rebuild only after the assignment has completed, so every binding derived from
   // the store (pins, prepared rows, hidden keys) is current.
-  function setStore(next, keepListPickerGeneration, followSelection) {
+  function setStore(next, keepListPickerGeneration, followSelection, fromOrderWrite) {
+    var overviewIndex = root.listPickerSelectedIndex
+    var overviewRow = root.listPickerOpen && root.listPickerMode === "lists"
+      && root.listPickerGeneration === keepListPickerGeneration ? root.listPickerDisplayRows[overviewIndex] : null
+    if (!fromOrderWrite) root.pendingListOrder = null
     var previousStore = root.store
     var listVanished = root.activeListId !== "" && !ClipboardHistory.findList(next, root.activeListId)
     var source = followSelection && root.opened && !listVanished ? root.selectedSource() : null
@@ -2606,6 +2851,10 @@ Item {
       if (root.previewExpanded) root.closeExpandedPreview()
     }
     root.store = next
+    if (overviewRow && overviewRow.kind === "list") {
+      root.highlightOverviewList(overviewRow.listId, overviewIndex)
+      Qt.callLater(root.positionListPickerAtSelected)
+    }
     root.invalidateEntryActions(keepListPickerGeneration)
     // A rename ends once its row leaves the current view, even if the item is kept elsewhere.
     if (root.renaming) {
@@ -2654,11 +2903,12 @@ Item {
 
   // A corrupt, oversized, or unreadable pins file is never overwritten: every pin
   // change is refused until the file is fixed and read again.
-  function pinsActionBlocked() {
+  function pinsActionBlocked(allowOrderWrite) {
     var message = ""
     if (root.pinsReadInFlight || root.pinsStatus === "loading") message = "Pinned entries are still loading"
     else if (root.pinsStatus !== "ok") message = root.pinsError || root.pinsStatusMessage(root.pinsStatus)
-    else if (root.pinsBusy) message = "Pinned entries are still being updated"
+    else if (root.pinsBusy && !(allowOrderWrite && root.listOrderWriting && root.pendingListOrder))
+      message = "Pinned entries are still being updated"
     if (message) root.reportPinError(message, true)
     return message !== ""
   }
@@ -2706,6 +2956,7 @@ Item {
     var generation = root.publishedImageGeneration >= 0 ? root.publishedImageGeneration : root.openGeneration
     var serialized = ClipboardHistory.serializeStore(nextStore)
     if (serialized.status !== "ok") {
+      if (opts.listOrder) root.pendingListOrder = null
       root.reportPinError(opts.listOperation
         ? ClipboardHistory.listErrorMessage(serialized.status, opts.listName)
         : (serialized.status === "oversized"
@@ -2715,8 +2966,13 @@ Item {
       return
     }
     root.pinsBusy = true
+    root.listOrderWriting = opts.listOrder === true
     root.runWorkerJob("write-pins", [], serialized.text, function(exitCode, output, errors) {
       root.pinsBusy = false
+      root.listOrderWriting = false
+      var keepGeneration = opts.keepListPickerGeneration
+      if (opts.listOrder && root.pendingListOrder && (root.listPickerMode === "lists" || root.listPickerReturn))
+        keepGeneration = root.listPickerGeneration
       if (exitCode !== 0 || output !== "ok\n") {
         root.reportPinError(root.jobError(
           opts.listOperation ? "Could not update lists" : "Could not save pinned entries",
@@ -2726,13 +2982,19 @@ Item {
         // only against that state, and not at all if it cannot be read.
         root.startPinsRead(function(readOk) {
           if (readOk && onFailure) onFailure()
-        })
+        }, root.listPickerMode === "lists" || root.listPickerReturn ? keepGeneration : undefined)
         return
       }
       root.clearPinActionError()
+      // A read requested during a move discarded the queue. Read the committed order now.
+      if (opts.listOrder && !root.pendingListOrder) {
+        root.startPinsRead()
+        return
+      }
       var previousStore = root.store
-      root.setStore(serialized.store, opts.keepListPickerGeneration, generation === root.openGeneration)
-      if (onSuccess) onSuccess()
+      var hadOpenCard = root.actionsOpen || root.listPickerOpen
+      root.setStore(serialized.store, keepGeneration, generation === root.openGeneration, opts.listOrder)
+      if (onSuccess) onSuccess(hadOpenCard)
       var released = ClipboardHistory.releasedImagePaths(previousStore, serialized.store)
       for (var i = 0; i < released.length; i++) root.releasePinnedImage(released[i])
     }, root.pinsJobTimeout)
@@ -2796,6 +3058,7 @@ Item {
     root.cursorActive = true
     root.selectedIndex = index
     var row = displayModel.get(index)
+    var renameRequest = rename ? { opening: root.openGeneration, expanded: root.previewExpanded } : null
     if (row.pinned && !rename) {
       root.unpinStoredItem(row.itemId, false)
       return
@@ -2811,10 +3074,10 @@ Item {
         root.reportPinError(root.pinAddErrorMessage(pinned.status))
         return
       }
-      root.writePinnedStore(pinned.store, "", rename)
+      root.writePinnedStore(pinned.store, "", renameRequest)
       return
     }
-    root.pinRow(row, rename)
+    root.pinRow(row, renameRequest)
   }
 
   function pinAddErrorMessage(status) {
@@ -2854,23 +3117,23 @@ Item {
     return true
   }
 
-  function writePinnedStore(nextStore, copy, rename) {
+  function writePinnedStore(nextStore, copy, renameRequest) {
     var itemId = nextStore.pinned.length > 0 ? nextStore.pinned[0] : ""
-    root.writePins(nextStore, function() {
+    root.writePins(nextStore, function(hadOpenCard) {
       var row = root.selectedRow()
       // Rename only the visible new pin, and only when nothing else has taken over.
-      if (rename && row && row.stored && row.itemId === itemId && root.opened
-          && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
-          && !root.listPickerOpen && !root.externalBusy && !root.previewExpanded)
+      if (renameRequest && root.opened && root.openGeneration === renameRequest.opening
+          && row && row.stored && row.itemId === itemId && root.previewExpanded === renameRequest.expanded
+          && !hadOpenCard && !root.clearConfirmOpen && !root.editorOpen && !root.externalBusy && !root.renaming)
         root.startRename()
     }, copy ? function() {
       root.releasePinnedImage(copy)
     } : null)
   }
 
-  function pinRow(row, rename) {
+  function pinRow(row, renameRequest) {
     if (row.pinned) {
-      if (rename) root.startRename()
+      if (renameRequest) root.startRename()
       return
     }
     if (row.entryType === "oversized") {
@@ -2894,7 +3157,7 @@ Item {
         root.reportPinError(root.pinAddErrorMessage(pinned.status))
         return
       }
-      root.writePinnedStore(pinned.store, "", rename)
+      root.writePinnedStore(pinned.store, "", renameRequest)
       return
     }
     if (root.store.items.length >= ClipboardHistory.maxSavedItems) {
@@ -2902,7 +3165,7 @@ Item {
       return
     }
     if (entry.type !== "image") {
-      root.addPinnedEntry(entry, "", "", rename)
+      root.addPinnedEntry(entry, "", "", renameRequest)
       return
     }
     root.publishSavedImage(
@@ -2911,12 +3174,12 @@ Item {
       "Pinning an image requires a valid local image path",
       "Could not copy the image for pinning",
       function(copiedEntry, imageSource, copy) {
-        root.addPinnedEntry(copiedEntry, imageSource, copy, rename)
+        root.addPinnedEntry(copiedEntry, imageSource, copy, renameRequest)
       }
     )
   }
 
-  function addPinnedEntry(entry, sourcePath, copy, rename) {
+  function addPinnedEntry(entry, sourcePath, copy, renameRequest) {
     var added = ClipboardHistory.pinEntry(root.store, entry, {
       savedAt: new Date().toISOString(),
       sourcePath: sourcePath || undefined
@@ -2926,7 +3189,7 @@ Item {
       root.releasePinnedImage(copy)
       return
     }
-    root.writePinnedStore(added.store, copy, rename)
+    root.writePinnedStore(added.store, copy, renameRequest)
   }
 
   function unpinStoredItem(itemId, removeHistory) {
@@ -2997,7 +3260,7 @@ Item {
   function requestDeleteList(listId) {
     var list = ClipboardHistory.findList(root.store, listId || root.activeListId)
     if (!list) return
-    if (root.pinsActionBlocked()) return
+    if (root.pinsActionBlocked(root.listPickerMode === "lists")) return
     root.cancelRename(false)
     root.closeActions(false)
     root.closeListPicker(false)
@@ -3019,7 +3282,8 @@ Item {
       root.reportPinError(ClipboardHistory.listErrorMessage(deleted.status, list.name || listName))
       return
     }
-    root.writePins(deleted.store, null, null, { listOperation: true, listName: list.name || listName })
+    root.writePins(deleted.store, null, null, { listOperation: true, listName: list.name || listName,
+      keepListPickerGeneration: root.listPickerOpen ? root.listPickerGeneration : undefined })
   }
 
   function removeListItem(listId, itemId) {
@@ -3298,7 +3562,7 @@ Item {
     MouseArea {
       anchors.fill: parent
       onClicked: {
-        if (root.listPickerOpen) root.closeListPicker()
+        if (root.listPickerOpen) root.dismissListPicker()
         else if (root.actionsOpen) root.closeActions()
         else root.close()
       }
@@ -3362,7 +3626,7 @@ Item {
             return
           }
           if (root.listPickerOpen) {
-            if (event.key === Qt.Key_Escape || root.isListPickerShortcut(event)) root.closeListPicker()
+            if (event.key === Qt.Key_Escape || root.pickerCloseShortcut(event)) root.dismissListPicker()
             else listPickerSearch.forceActiveFocus()
             event.accepted = true
             return
@@ -3390,6 +3654,9 @@ Item {
             } else if (ctrl && event.key === Qt.Key_E && root.expandedKind === "text") {
               root.startEditor()
               event.accepted = true
+            } else if (event.key === Qt.Key_F2 && previewPane.activeRow && previewPane.activeRow.stored) {
+              root.startRename()
+              event.accepted = true
             } else if (event.key === Qt.Key_PageUp) {
               expandedTextScroll.contentY = Math.max(0, expandedTextScroll.contentY - expandedTextScroll.height * 0.8)
               event.accepted = true
@@ -3402,7 +3669,10 @@ Item {
 
           if (root.editorOpen) return
 
-          if (event.key === Qt.Key_Escape) {
+          if (root.isAllListsShortcut(event)) {
+            root.openAllLists()
+            event.accepted = true
+          } else if (event.key === Qt.Key_Escape) {
             if (root.filterText) root.setFilter("")
             else root.close()
             event.accepted = true
@@ -3662,7 +3932,7 @@ Item {
 
                     Repeater {
                       id: listTabRepeater
-                      model: root.store.lists
+                      model: root.tabLists
 
                       TabChip {
                         required property var modelData
@@ -3674,34 +3944,15 @@ Item {
                       }
                     }
 
-                    Rectangle {
-                      id: addListTab
+                    TabButton {
                       objectName: "addListTab"
-                      implicitWidth: Math.max(root.countHeaderHeight, addTabIcon.width + Style.space(12))
-                      implicitHeight: root.countHeaderHeight
-                      height: parent.height
-                      radius: Math.min(height / 2, root.innerRadius)
-                      color: addTabMouse.containsMouse
-                        ? Style.hoverFillFor(root.foreground, root.selectedText)
-                        : "transparent"
-
-                      HugeIcon {
-                        id: addTabIcon
-                        anchors.centerIn: parent
-                        width: Style.font.caption + Style.space(2)
-                        height: width
-                        name: "add"
-                        color: root.foreground
-                        opacity: addTabMouse.containsMouse ? 0.9 : 0.55
-                      }
-
-                      MouseArea {
-                        id: addTabMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.openListPickerCreate()
-                      }
+                      iconName: "add"
+                      onClicked: root.openListPickerCreate()
+                    }
+                    TabButton {
+                      objectName: "allListsTab"
+                      iconName: "folder"
+                      onClicked: root.openAllLists()
                     }
                   }
                 }
@@ -4221,11 +4472,23 @@ Item {
                 elide: Text.ElideRight
               }
 
+              SavedItemTitle {
+                id: previewName
+                objectName: "previewName"
+                itemName: previewPane.activeRow && previewPane.activeRow.stored ? previewPane.activeRow.name : ""
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: previewPane.padding
+                anchors.rightMargin: previewPane.padding
+                anchors.top: previewCaption.bottom
+                anchors.topMargin: visible ? Style.space(8) : 0
+              }
+
               Item {
                 id: previewBody
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.top: previewCaption.bottom
+                anchors.top: previewName.bottom
                 anchors.bottom: previewDetails.top
                 anchors.leftMargin: previewPane.padding
                 anchors.rightMargin: previewPane.padding
@@ -4345,7 +4608,8 @@ Item {
                   anchors.centerIn: parent
                   value: previewPane.activeRow
                   swatchSize: Math.min(Style.space(170), previewBody.width * 0.6,
-                    previewBody.height - Style.font.heading - Style.font.caption * 2 - Style.space(12) * 3 - Style.space(12))
+                    previewBody.height - (previewName.visible ? labelHeight
+                      : Style.font.heading + Style.font.caption * 2 + Style.space(12) * 4))
                 }
               }
             }
@@ -4454,11 +4718,28 @@ Item {
           font.pixelSize: Style.font.caption
         }
 
+        SavedItemTitle {
+          id: expandedName
+          objectName: "expandedName"
+          itemName: previewName.itemName
+          width: parent.width
+          anchors.top: expandedTitle.bottom
+        }
+
+        Item {
+          id: expandedBody
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: expandedName.bottom
+          anchors.topMargin: expandedName.visible ? Style.space(12) : 0
+          anchors.bottom: expandedTruncation.top
+        }
+
         Image {
           visible: root.expandedKind === "image"
           anchors.left: parent.left
           anchors.right: parent.right
-          anchors.top: expandedTitle.bottom
+          anchors.top: expandedBody.top
           anchors.bottom: expandedTruncation.top
           source: root.expandedImage
           sourceSize.width: Math.max(1, root.cardWidth)
@@ -4470,9 +4751,10 @@ Item {
 
         ColorPreview {
           visible: root.expandedKind === "color"
-          anchors.centerIn: parent
+          anchors.centerIn: expandedName.visible ? expandedBody : parent
           value: root.expandedColor
-          swatchSize: Math.min(Style.space(320), expandedView.width * 0.55)
+          swatchSize: Math.min(Style.space(320), expandedView.width * 0.55,
+            expandedName.visible ? expandedBody.height - labelHeight : Infinity)
           hexFontSize: Style.font.display
         }
 
@@ -4481,7 +4763,7 @@ Item {
           visible: root.expandedKind === "text"
           anchors.left: parent.left
           anchors.right: parent.right
-          anchors.top: expandedTitle.bottom
+          anchors.top: expandedBody.top
           anchors.bottom: expandedTruncation.top
           clip: true
           contentWidth: width
@@ -4663,8 +4945,6 @@ Item {
         height: Math.max(Style.space(24), implicitHeight)
         text: "Actions · Ctrl+."
         visible: !root.clearConfirmOpen
-        enabled: root.editorOpen || displayModel.count > 0 || !!root.activeList || root.pinsStatus === "ok"
-        opacity: enabled ? 1 : 0.45
         foreground: root.foreground
         accent: root.selectedText
         background: Util.alpha(root.foreground, 0.055)
@@ -4926,7 +5206,7 @@ Item {
         MouseArea {
           anchors.fill: parent
           hoverEnabled: true
-          onClicked: root.closeListPicker()
+          onClicked: root.dismissListPicker()
           onWheel: function(wheel) { wheel.accepted = true }
         }
 
@@ -4985,7 +5265,7 @@ Item {
                 ? "New list"
                 : root.listPickerMode === "rename"
                   ? "Rename list"
-                  : "Save to list"
+                  : root.listPickerMode === "lists" ? "Lists" : "Save to list"
               textFormat: Text.PlainText
               color: root.foreground
               font.family: root.fontFamily
@@ -5050,8 +5330,14 @@ Item {
                   var ctrlOnly = mods === Qt.ControlModifier
                   var shiftOnly = mods === Qt.ShiftModifier
                   var noMods = mods === Qt.NoModifier
-                  if (event.key === Qt.Key_Escape || (ctrlOnly && event.key === Qt.Key_L)) {
-                    root.closeListPicker()
+                  var overview = root.listPickerMode === "lists"
+                  if (event.key === Qt.Key_Escape || root.pickerCloseShortcut(event)) {
+                    root.dismissListPicker()
+                  } else if (overview && mods === Qt.AltModifier
+                      && [Qt.Key_Up, Qt.Key_Down, Qt.Key_K, Qt.Key_J].indexOf(event.key) >= 0) {
+                    root.moveOverviewList(event.key === Qt.Key_Up || event.key === Qt.Key_K ? -1 : 1)
+                  } else if (overview && noMods && (event.key === Qt.Key_F2 || event.key === Qt.Key_Delete)) {
+                    root.manageOverviewList(event.key === Qt.Key_Delete)
                   } else if (event.key === Qt.Key_Up || (ctrlOnly && event.key === Qt.Key_K)) {
                     root.selectListPickerRow(-1)
                   } else if (event.key === Qt.Key_Down || (ctrlOnly && event.key === Qt.Key_J)) {
@@ -5069,7 +5355,7 @@ Item {
               Text {
                 anchors.fill: listPickerSearch
                 visible: listPickerSearch.text.length === 0
-                text: root.listPickerMode === "rename"
+                text: root.listPickerMode === "lists" ? "Find list…" : root.listPickerMode === "rename"
                   ? "List name…"
                   : root.listPickerMode === "create" || !root.hasLists
                     ? "New list name…"
@@ -5089,7 +5375,8 @@ Item {
               anchors.rightMargin: listPickerScrollIndicator.visible ? Style.space(9) : 0
               anchors.top: listPickerSearchFrame.bottom
               anchors.topMargin: root.contentSpacing
-              anchors.bottom: parent.bottom
+              anchors.bottom: overviewHint.visible ? overviewHint.top : parent.bottom
+              anchors.bottomMargin: overviewHint.visible ? Style.space(4) : 0
               model: root.listPickerDisplayRows
               currentIndex: root.listPickerSelectedIndex
               clip: true
@@ -5144,8 +5431,8 @@ Item {
                       anchors.centerIn: parent
                       width: Style.font.caption + Style.space(2)
                       height: width
-                      visible: pickerRow.modelData.kind === "create" || pickerRow.modelData.checked === true
-                      name: pickerRow.modelData.kind === "create" ? "add" : "check"
+                      visible: pickerRow.modelData.kind !== "list" || pickerRow.modelData.checked === true
+                      name: pickerRow.modelData.kind !== "list" ? "add" : "check"
                       color: root.foreground
                     }
                   }
@@ -5191,6 +5478,21 @@ Item {
                   }
                 }
               }
+            }
+
+            Text {
+              id: overviewHint
+              visible: root.listPickerMode === "lists"
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.bottom: parent.bottom
+              text: "Enter open · Alt+↑↓ move · F2 rename · Del delete"
+              textFormat: Text.PlainText
+              color: root.foreground
+              opacity: 0.6
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
 
             Text {
