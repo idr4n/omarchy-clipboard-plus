@@ -890,9 +890,9 @@ assert.equal(countTrimmed.entries[0].text, "newest");
 
 // Store constants and removed v1 write helpers.
 assert.equal(history.storeFileVersion, 2);
-assert.equal(history.maxLists, 20);
+assert.equal(history.maxLists, 100);
 assert.equal(history.maxListItems, 100);
-assert.equal(history.maxSavedItems, 300);
+assert.equal(history.maxSavedItems, 1000);
 assert.equal(history.maxListNameLength, 40);
 assert.equal(history.reservedListName, "Clipboard");
 assert.equal(history.maxPins, 50);
@@ -1343,7 +1343,7 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
     assert.deepEqual(res, { status: "invalid", store: history.emptyStore() }, JSON.stringify(invalidDoc));
   }
 
-  // Oversized limits: >50 pins, >20 lists, >100 items in a list, >300 saved items, >1 MiB entry, >4 MiB aggregate text.
+  // Oversized limits: >50 pins, >100 lists, >100 items in a list, >1000 saved items, >1 MiB entry, >4 MiB aggregate text.
   const makeItems = (count) => Array.from({ length: count }, (_, i) => ({
     id: "i" + (i + 1),
     entry: { type: "text", text: "item " + i },
@@ -1361,7 +1361,7 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
     version: 2,
     items: [],
     pinned: [],
-    lists: Array.from({ length: 21 }, (_, i) => ({ id: "l" + (i + 1), name: "List " + i, createdAt, items: [] })),
+    lists: Array.from({ length: history.maxLists + 1 }, (_, i) => ({ id: "l" + (i + 1), name: "List " + i, createdAt, items: [] })),
   }).status, "oversized");
 
   const items101 = makeItems(101);
@@ -1372,28 +1372,25 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
     lists: [{ id: "l1", name: "Big", createdAt, items: items101.map((it) => it.id) }],
   }).status, "oversized");
 
-  const items300 = makeItems(300);
+  // Every saved item must be referenced, so the full pool is spread over lists of maxListItems.
+  const inLists = (items) => Array.from({ length: Math.ceil(items.length / history.maxListItems) }, (_, l) => ({
+    id: "l" + (l + 1), name: "Part " + (l + 1), createdAt,
+    items: items.slice(l * history.maxListItems, (l + 1) * history.maxListItems).map((it) => it.id),
+  }));
+  const itemsFull = makeItems(history.maxSavedItems);
   assert.equal(history.validateStore({
     version: 2,
-    items: items300,
+    items: itemsFull,
     pinned: [],
-    lists: [
-      { id: "l1", name: "Part 1", createdAt, items: items300.slice(0, 100).map((it) => it.id) },
-      { id: "l2", name: "Part 2", createdAt, items: items300.slice(100, 200).map((it) => it.id) },
-      { id: "l3", name: "Part 3", createdAt, items: items300.slice(200, 300).map((it) => it.id) },
-    ],
+    lists: inLists(itemsFull),
   }).status, "ok");
 
-  const items301 = makeItems(301);
+  const itemsOver = makeItems(history.maxSavedItems + 1);
   assert.equal(history.validateStore({
     version: 2,
-    items: items301,
-    pinned: ["i301"],
-    lists: [
-      { id: "l1", name: "Part 1", createdAt, items: items301.slice(0, 100).map((it) => it.id) },
-      { id: "l2", name: "Part 2", createdAt, items: items301.slice(100, 200).map((it) => it.id) },
-      { id: "l3", name: "Part 3", createdAt, items: items301.slice(200, 300).map((it) => it.id) },
-    ],
+    items: itemsOver,
+    pinned: [],
+    lists: inLists(itemsOver),
   }).status, "oversized");
 
   assert.equal(history.validateStore({
@@ -1648,22 +1645,24 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
   assert.deepEqual(history.deleteList(cur, "missing"), { status: "missing", store: cur });
 }
 
-// Capacity limits on lists (20), list items (100), saved items (300), and aggregate text across operations.
+// Capacity limits on lists (100), list items (100), saved items (1000), and aggregate text across operations.
 {
-  let twentyLists = history.emptyStore();
+  let fullLists = history.emptyStore();
   for (let i = 0; i < history.maxLists; i++) {
-    const res = history.createList(twentyLists, "List " + i, { createdAt, id: "l" + i });
+    const res = history.createList(fullLists, "List " + i, { createdAt, id: "l" + i });
     assert.equal(res.status, "ok");
-    twentyLists = res.store;
+    fullLists = res.store;
   }
-  deepFreeze(twentyLists);
-  assert.deepEqual(history.createList(twentyLists, "Twenty-first", { createdAt }),
-    { status: "lists-full", store: twentyLists, listId: "" });
-  assert.equal(history.createList(twentyLists, "list 0", { createdAt }).status, "name-taken");
+  deepFreeze(fullLists);
+  assert.deepEqual(history.createList(fullLists, "One too many", { createdAt }),
+    { status: "lists-full", store: fullLists, listId: "" });
+  assert.equal(history.createList(fullLists, "list 0", { createdAt }).status, "name-taken");
 
-  // Fill l0 to 100 items, l1 to 100 items, l2 to 100 items = 300 saved items total.
+  // Fill buckets lb0, lb1, … to maxListItems each until the store holds maxSavedItems.
+  const buckets = history.maxSavedItems / history.maxListItems;
+  assert.ok(Number.isInteger(buckets) && buckets < history.maxLists);
   let capped = history.emptyStore();
-  for (let l = 0; l < 3; l++) {
+  for (let l = 0; l < buckets; l++) {
     capped = history.createList(capped, "Bucket " + l, { createdAt, id: "lb" + l }).store;
     for (let i = 0; i < history.maxListItems; i++) {
       const idx = l * history.maxListItems + i;
@@ -1672,7 +1671,7 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
       capped = res.store;
     }
   }
-  capped = history.createList(capped, "Bucket 3", { createdAt, id: "lb3" }).store;
+  capped = history.createList(capped, "Empty bucket", { createdAt, id: "lbx" }).store;
   deepFreeze(capped);
   assert.equal(capped.items.length, history.maxSavedItems);
 
@@ -1684,15 +1683,15 @@ for (const badId of ["", "i", "I1", "1abc", "i-1", "i_1", "i" + "a".repeat(16), 
   assert.deepEqual(history.addEntryToList(capped, "lb0", "entry-0", { savedAt }),
     { status: "duplicate", store: capped, itemId: "" });
 
-  // lb3 is empty, but store has 300 saved items: new entry fails with "items-full", BOTH in addEntryToList and pinEntry!
-  assert.deepEqual(history.addEntryToList(capped, "lb3", "brand-new-301", { savedAt }),
+  // lbx is empty, but the store is full: a new entry fails with "items-full", BOTH in addEntryToList and pinEntry!
+  assert.deepEqual(history.addEntryToList(capped, "lbx", "brand-new-extra", { savedAt }),
     { status: "items-full", store: capped, itemId: "" });
-  assert.deepEqual(history.pinEntry(capped, "brand-new-301", { savedAt }),
+  assert.deepEqual(history.pinEntry(capped, "brand-new-extra", { savedAt }),
     { status: "items-full", store: capped, itemId: "" });
 
-  // Reusing one of the 300 existing items in lb3 or pinned succeeds ("ok") because no 301st item is created!
-  assert.equal(history.addEntryToList(capped, "lb3", "entry-5", { savedAt }).status, "ok");
-  assert.equal(history.addItemToList(capped, "lb3", "it5").status, "ok");
+  // Reusing an existing item in lbx or as a pin succeeds ("ok") because no new item is created!
+  assert.equal(history.addEntryToList(capped, "lbx", "entry-5", { savedAt }).status, "ok");
+  assert.equal(history.addItemToList(capped, "lbx", "it5").status, "ok");
   assert.equal(history.pinEntry(capped, "entry-5", { savedAt }).status, "ok");
   assert.equal(history.pinItem(capped, "it5").status, "ok");
 
@@ -2076,10 +2075,10 @@ assert.equal(history.tabCountLabel(undefined, undefined), "0");
   assert.equal(history.listErrorMessage("name-too-long"), "List names can have at most 40 characters");
   assert.equal(history.listErrorMessage("name-reserved"), "“Clipboard” is reserved; choose another list name");
   assert.equal(history.listErrorMessage("name-taken"), "A list with that name already exists");
-  assert.equal(history.listErrorMessage("lists-full"), "List limit reached (20); delete a list first");
+  assert.equal(history.listErrorMessage("lists-full"), "List limit reached (100); delete a list first");
   assert.equal(history.listErrorMessage("list-full", "Work"), "Work is full (100 items); remove an item first");
   assert.equal(history.listErrorMessage("list-full", ""), "List is full (100 items); remove an item first");
-  assert.equal(history.listErrorMessage("items-full"), "Saved item limit reached (300); remove a saved item first");
+  assert.equal(history.listErrorMessage("items-full"), "Saved item limit reached (1000); remove a saved item first");
   assert.equal(history.listErrorMessage("oversized"), "Saved items would exceed their size limit");
   assert.equal(history.listErrorMessage("invalid"), "Could not update lists");
   assert.equal(history.listErrorMessage("missing"), "Could not update lists");

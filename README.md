@@ -23,7 +23,7 @@ helpers, so it does not start another `wl-paste` watcher or Quickshell process.
 - Copy colors as HEX, RGB(A), or HSL(A), or pick a screen color into a draft
 - Save an image copy or annotate it in Omasnap without touching the original
 - Pin up to 50 entries, with optional names, so they survive history limits and clearing
-- Keep named lists like pinboards, with up to 100 items in each of 20 lists, across history limits and clearing
+- Keep named lists like pinboards, with up to 100 items in each of 100 lists, across history limits and clearing
 - Paste, copy, open, remove, or clear history entries from the keyboard
 - Follow the active Omarchy theme through the shell's shared UI components
 
@@ -277,10 +277,10 @@ trimming, unique ignoring case. The name `Clipboard` is reserved.
 
 | Limit | Maximum |
 | --- | ---: |
-| Lists | 20 |
+| Lists | 100 |
 | Items per list | 100 |
 | Pins | 50 |
-| Unique saved items across pins and lists | 300 |
+| Unique saved items across pins and lists | 1,000 |
 | List name | 40 characters |
 | Item name | 120 characters |
 

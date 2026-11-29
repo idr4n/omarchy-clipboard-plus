@@ -981,9 +981,9 @@ var maxPinnedAtLength = 64
 var pinsFileVersion = 1
 var storeFileVersion = 2
 var maxPinsFileBytes = maxHistoryFileBytes
-var maxLists = 20
+var maxLists = 100
 var maxListItems = 100
-var maxSavedItems = 300
+var maxSavedItems = 1000
 var maxListNameLength = 40
 var reservedListName = "Clipboard"
 var storeIdAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -2168,22 +2168,43 @@ function listSubtitleLabel(names) {
   return names[0] + (names.length > 1 ? " +" + (names.length - 1) : "")
 }
 
+// One pass over the lists builds every item's list names (as itemListNames gives
+// them) and one pass over the items indexes them; asking per item or per list
+// would cost lists × list length or lists × items.
 function prepareListedRows(store) {
   if (!store || !Array.isArray(store.lists)) return []
+  var namesById = Object.create(null)
+  for (var n = 0; n < store.lists.length; n++) {
+    var named = store.lists[n]
+    if (!named || !Array.isArray(named.items) || typeof named.name !== "string" || !named.name) continue
+    var once = Object.create(null)
+    for (var m = 0; m < named.items.length; m++) {
+      var memberId = named.items[m]
+      if (typeof memberId !== "string" || once[memberId] === true) continue
+      once[memberId] = true
+      if (!namesById[memberId]) namesById[memberId] = []
+      namesById[memberId].push(named.name)
+    }
+  }
+  var byId = Object.create(null)
+  var stored = Array.isArray(store.items) ? store.items : []
+  for (var j = 0; j < stored.length; j++) {
+    if (stored[j] && typeof stored[j].id === "string") byId[stored[j].id] = stored[j]
+  }
   var seen = Object.create(null)
   var pinned = store.pinned || []
   for (var p = 0; p < pinned.length; p++) seen[pinned[p]] = true
   var rows = []
   for (var l = 0; l < store.lists.length; l++) {
     var list = store.lists[l]
-    var items = listItems(store, list && list.id)
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i]
-      if (seen[item.id]) continue
+    var ids = list && Array.isArray(list.items) ? list.items : []
+    for (var i = 0; i < ids.length; i++) {
+      var item = byId[ids[i]]
+      if (!item || seen[item.id]) continue
       seen[item.id] = true
       var row = prepareSavedItemRow(item, false)
       if (row) {
-        row.listLabel = listSubtitleLabel(itemListNames(store, item.id))
+        row.listLabel = listSubtitleLabel(namesById[item.id] || [])
         rows.push(row)
       }
     }
