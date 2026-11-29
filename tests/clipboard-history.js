@@ -1652,7 +1652,11 @@ const pinHistory = parsedEntries([
 const preparedPinHistory = history.prepareRows(pinHistory);
 const preparedPinList = history.preparePins(renamedStorePins);
 const hiddenKeys = history.pinnedKeySet(renamedStorePins);
-assert.deepEqual(preparedPinList.map((row) => [row.pinned, row.pinIndex, row.index]), [[true, 0, -1], [true, 1, -1], [true, 2, -1]]);
+assert.ok(preparedPinHistory.every((row) => row.stored === false && row.itemId === "" && row.pinned === false));
+assert.deepEqual(
+  preparedPinList.map((row) => [row.stored, row.pinned, row.itemId, row.index]),
+  [[true, true, "ic3", -1], [true, true, "ib2", -1], [true, true, "ia1", -1]],
+);
 assert.equal(preparedPinList[0].previewText, "photo one.png");
 assert.equal(preparedPinList[0].previewImage, fileSource);
 assert.equal(preparedPinList[0].path, fileSource);
@@ -1660,18 +1664,18 @@ assert.equal(preparedPinList[0].entryType, "file");
 assert.equal(preparedPinList[1].previewImage, imageCopy);
 assert.equal(preparedPinList[2].name, "Work login");
 let sections = history.displaySections(preparedPinList, preparedPinHistory, "", 60, "all", hiddenKeys);
-assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [0, 1, 2]);
+assert.deepEqual(sections.pinned.map((row) => row.itemId), ["ic3", "ib2", "ia1"]);
 assert.deepEqual(sections.recent.map((row) => row.index), [0, 4, 5]);
 assert.equal(sections.recentCount, 3);
 assert.equal(sections.total, 6);
 sections = history.displaySections(preparedPinList, preparedPinHistory, "work LOGIN", 60, "all", hiddenKeys);
-assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [2]);
+assert.deepEqual(sections.pinned.map((row) => row.itemId), ["ia1"]);
 assert.equal(sections.total, 1);
 sections = history.displaySections(preparedPinList, preparedPinHistory, "secret", 60, "all", hiddenKeys);
-assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [2]);
+assert.deepEqual(sections.pinned.map((row) => row.itemId), ["ia1"]);
 assert.deepEqual(sections.recent, []);
 sections = history.displaySections(preparedPinList, preparedPinHistory, "photo", 60, "images", hiddenKeys);
-assert.deepEqual(sections.pinned.map((row) => row.pinIndex), [0]);
+assert.deepEqual(sections.pinned.map((row) => row.itemId), ["ic3"]);
 sections = history.displaySections(preparedPinList, preparedPinHistory, "", 60, "colors", hiddenKeys);
 assert.deepEqual([sections.pinned.length, sections.recent.map((row) => row.index)], [0, [4]]);
 sections = history.displaySections(preparedPinList, preparedPinHistory, "", 1, "all", hiddenKeys);
@@ -1724,5 +1728,110 @@ assert.equal(history.findSavedItem(proseStore, copiedFile + "\n"), proseList[0].
 assert.equal(history.clearHistoryMessage(0), "Delete entire clipboard history?");
 assert.equal(history.clearHistoryMessage(1), "Delete clipboard history? 1 pinned entry is kept.");
 assert.equal(history.clearHistoryMessage(3), "Delete clipboard history? 3 pinned entries are kept.");
+
+// Slice 2 helpers: tabCountLabel, listEmptyText, findList, findSavedItemById, prepareListRows.
+assert.equal(history.tabCountLabel(17, 17), "17");
+assert.equal(history.tabCountLabel(60, 85), "60 OF 85");
+assert.equal(history.tabCountLabel(0, 0), "0");
+assert.equal(history.tabCountLabel(1, 1), "1");
+assert.equal(history.tabCountLabel(90, 85), "85");
+assert.equal(history.tabCountLabel(-2, -5), "0");
+assert.equal(history.tabCountLabel(NaN, undefined), "0");
+
+// listEmptyText: empty list beats query/filter; query beats filter; all four type filters.
+assert.deepEqual(history.listEmptyText("Work", "", "all", 0), {
+  title: "Work is empty",
+  detail: "Press Ctrl+L on any entry to save it here",
+});
+assert.deepEqual(history.listEmptyText("Work", "foo", "colors", 0), {
+  title: "Work is empty",
+  detail: "Press Ctrl+L on any entry to save it here",
+});
+assert.deepEqual(history.listEmptyText("Work", "foo", "all", 4), {
+  title: "No matches for “foo” in Work",
+  detail: "",
+});
+assert.deepEqual(history.listEmptyText("Work", "foo", "colors", 4), {
+  title: "No matches for “foo” in Work",
+  detail: "",
+});
+for (const [filter, expected] of [
+  ["text", "No text in Work"],
+  ["links", "No links in Work"],
+  ["images", "No images in Work"],
+  ["colors", "No colors in Work"],
+]) {
+  assert.deepEqual(history.listEmptyText("Work", "", filter, 4), { title: expected, detail: "" }, filter);
+  assert.deepEqual(history.listEmptyText("Work", "   ", filter, 4), { title: expected, detail: "" }, filter + " whitespace");
+}
+assert.deepEqual(history.listEmptyText("Work", "", "all", 4), { title: "No entries in Work", detail: "" });
+
+{
+  // Legacy v1 pin objects without .id still prepare cleanly with stored: true, itemId: "".
+  const v1Prepared = history.preparePins([{ entry: { type: "text", text: "legacy pin" }, name: "Legacy", pinnedAt: savedAt }]);
+  assert.equal(v1Prepared.length, 1);
+  assert.deepEqual([v1Prepared[0].stored, v1Prepared[0].pinned, v1Prepared[0].itemId], [true, true, ""]);
+
+  let viewStore = history.renameItem(store, "ia1", "Staging SSH").store; // pinned: ["ic3", "ib2", "ia1"]
+  viewStore = history.createList(viewStore, "Work", { createdAt, id: "lwork" }).store;
+  viewStore = history.createList(viewStore, "Empty", { createdAt, id: "lempty" }).store;
+  // Add to Work in order: ia1 (pinned text), then unpinned named link, then unpinned color, then ib2 (pinned image).
+  // Because addEntryToList/addItemToList prepend newest first, Work.items will be: ["ib2", "icolor", "ilink", "ia1"].
+  viewStore = history.addItemToList(viewStore, "lwork", "ia1").store;
+  viewStore = history.addEntryToList(viewStore, "lwork", "https://docs.example.com/guide",
+    { savedAt, name: "Docs Portal", id: "ilink" }).store;
+  viewStore = history.addEntryToList(viewStore, "lwork", "#7aa2f7", { savedAt, id: "icolor" }).store;
+  viewStore = history.addItemToList(viewStore, "lwork", "ib2").store;
+  deepFreeze(viewStore);
+
+  assert.equal(history.findList(viewStore, "lwork").name, "Work");
+  assert.equal(history.findList(viewStore, "lempty").name, "Empty");
+  for (const missing of ["", "missing", "__proto__", "constructor", null]) {
+    assert.equal(history.findList(viewStore, missing), null, String(missing));
+    assert.equal(history.findSavedItemById(viewStore, missing), null, String(missing));
+    assert.deepEqual(history.prepareListRows(viewStore, missing), [], String(missing));
+  }
+  assert.equal(history.findList(null, "lwork"), null);
+  assert.equal(history.findSavedItemById(null, "ia1"), null);
+  assert.deepEqual(history.prepareListRows(null, "lwork"), []);
+  assert.equal(history.findSavedItemById(viewStore, "ilink").name, "Docs Portal");
+  assert.deepEqual(history.prepareListRows(viewStore, "lempty"), []);
+
+  const workRows = history.prepareListRows(viewStore, "lwork");
+  assert.deepEqual(
+    workRows.map((r) => [r.itemId, r.stored, r.pinned, r.entryType, r.index]),
+    [
+      ["ib2", true, true, "image", -1],
+      ["icolor", true, false, "color", -1],
+      ["ilink", true, false, "link", -1],
+      ["ia1", true, true, "text", -1],
+    ],
+  );
+  // Image matchKeys preserve sourcePath; custom names are searchable on both pinned and unpinned list items.
+  assert.ok(workRows[0].matchKeys.includes("image:" + imageSource));
+  assert.equal(workRows[2].name, "Docs Portal");
+  assert.equal(workRows[2].faviconHost, "docs.example.com");
+  assert.deepEqual(history.displayRows(workRows, "DOCS portal", history.maxListItems, "all").map((r) => r.itemId), ["ilink"]);
+  assert.deepEqual(history.displayRows(workRows, "staging ssh", history.maxListItems, "all").map((r) => r.itemId), ["ia1"]);
+  assert.deepEqual(history.displayRows(workRows, "", history.maxListItems, "colors").map((r) => r.itemId), ["icolor"]);
+  assert.deepEqual(history.displayRows(workRows, "", history.maxListItems, "links").map((r) => r.itemId), ["ilink"]);
+  assert.deepEqual(history.displayRows(workRows, "", history.maxListItems, "images").map((r) => r.itemId), ["ib2"]);
+  assert.deepEqual(history.displayRows(workRows, "", history.maxListItems, "text").map((r) => r.itemId), ["ia1"]);
+
+  // A full list (maxListItems) prepares and displays every item, newest first.
+  let fullStore = history.createList(history.emptyStore(), "Bulk", { createdAt, id: "lbulk" }).store;
+  for (let i = 0; i < history.maxListItems; i++)
+    fullStore = history.addEntryToList(fullStore, "lbulk", "bulk note " + i, { savedAt, id: "ib" + i }).store;
+  assert.equal(history.addEntryToList(fullStore, "lbulk", "one too many", { savedAt }).status, "list-full");
+  const fullRows = history.prepareListRows(fullStore, "lbulk");
+  assert.equal(fullRows.length, history.maxListItems);
+  assert.deepEqual([fullRows[0].itemId, fullRows[fullRows.length - 1].itemId], ["ib" + (history.maxListItems - 1), "ib0"]);
+  assert.equal(history.displayRows(fullRows, "", history.maxListItems, "all").length, history.maxListItems);
+}
+
+// listEmptyText and tabCountLabel tolerate missing inputs.
+assert.deepEqual(history.listEmptyText(null, undefined, undefined, undefined), { title: " is empty", detail: "Press Ctrl+L on any entry to save it here" });
+assert.deepEqual(history.listEmptyText("Work", null, null, 2), { title: "No entries in Work", detail: "" });
+assert.equal(history.tabCountLabel(undefined, undefined), "0");
 
 console.log("clipboard history model: ok");

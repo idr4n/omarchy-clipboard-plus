@@ -768,8 +768,9 @@ function prepareEntryRow(normalized, index) {
     linkDomain: domain,
     faviconHost: domain ? faviconHost(normalized.text) : "",
     matchKeys: entryMatchKeys(normalized),
+    stored: false,
+    itemId: "",
     pinned: false,
-    pinIndex: -1,
     name: "",
     index: index
   }
@@ -864,11 +865,38 @@ function sectionCaption(section, count) {
   return (section === "pinned" ? "PINNED" : "RECENT") + " · " + Math.max(0, Math.floor(Number(count) || 0))
 }
 
-function entryCountLabel(shown, total) {
+function tabCountLabel(shown, total) {
   var count = Math.max(0, Math.floor(Number(total) || 0))
   var visible = Math.max(0, Math.min(count, Math.floor(Number(shown) || 0)))
+  return visible < count ? visible + " OF " + count : String(count)
+}
+
+function entryCountLabel(shown, total) {
+  var count = Math.max(0, Math.floor(Number(total) || 0))
   var noun = count === 1 ? " ENTRY" : " ENTRIES"
-  return visible < count ? visible + " OF " + count + noun : count + noun
+  return tabCountLabel(shown, count) + noun
+}
+
+var emptyFilterNouns = { text: "text", links: "links", images: "images", colors: "colors" }
+
+function listEmptyText(name, query, typeFilter, itemCount) {
+  var listName = String(name || "")
+  var count = Math.max(0, Math.floor(Number(itemCount) || 0))
+  if (count === 0) {
+    return {
+      title: listName + " is empty",
+      detail: "Press Ctrl+L on any entry to save it here"
+    }
+  }
+  var search = String(query || "")
+  if (search.trim()) {
+    return { title: "No matches for “" + search + "” in " + listName, detail: "" }
+  }
+  var filter = normalizedTypeFilter(typeFilter)
+  if (Object.prototype.hasOwnProperty.call(emptyFilterNouns, filter)) {
+    return { title: "No " + emptyFilterNouns[filter] + " in " + listName, detail: "" }
+  }
+  return { title: "No entries in " + listName, detail: "" }
 }
 
 var entryTypeLabels = { text: "TEXT", oversized: "TEXT", link: "LINK", color: "COLOR", image: "IMAGE", file: "FILE" }
@@ -1911,18 +1939,32 @@ function itemListIds(store, itemId) {
   return ids
 }
 
-function listItems(store, listId) {
-  if (!store || typeof store !== "object" || !Array.isArray(store.items) || !Array.isArray(store.lists)
+function findSavedItemById(store, itemId) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.items)
+      || typeof itemId !== "string" || !itemId)
+    return null
+  for (var i = 0; i < store.items.length; i++) {
+    var item = store.items[i]
+    if (item && item.id === itemId) return item
+  }
+  return null
+}
+
+function findList(store, listId) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.lists)
       || typeof listId !== "string" || !listId)
-    return []
-  var target = null
+    return null
   for (var i = 0; i < store.lists.length; i++) {
     var list = store.lists[i]
-    if (list && list.id === listId) {
-      target = list
-      break
-    }
+    if (list && list.id === listId) return list
   }
+  return null
+}
+
+function listItems(store, listId) {
+  if (!store || typeof store !== "object" || !Array.isArray(store.items))
+    return []
+  var target = findList(store, listId)
   if (!target || !Array.isArray(target.items)) return []
   var byId = Object.create(null)
   for (var j = 0; j < store.items.length; j++) {
@@ -1979,20 +2021,42 @@ function removePinnedFromHistory(history, pin) {
   return next
 }
 
+function prepareSavedItemRow(item, pinned) {
+  var normalized = normalizeEntry(item && item.entry)
+  if (!normalized) return null
+  var row = prepareEntryRow(normalized, -1)
+  row.matchKeys = pinMatchKeys(item)
+  row.stored = true
+  row.itemId = typeof item.id === "string" ? item.id : ""
+  row.pinned = pinned === true
+  row.name = String(item.name || "")
+  if (row.name) row.searchText = row.name.toLowerCase() + " " + row.searchText
+  return row
+}
+
 function preparePins(pins) {
   var values = Array.isArray(pins) ? pins : []
   var rows = []
   for (var i = 0; i < values.length && i < maxPins; i++) {
-    var pin = values[i]
-    var normalized = normalizeEntry(pin && pin.entry)
-    if (!normalized) continue
-    var row = prepareEntryRow(normalized, -1)
-    row.matchKeys = pinMatchKeys(pin)
-    row.pinned = true
-    row.pinIndex = i
-    row.name = String(pin.name || "")
-    if (row.name) row.searchText = row.name.toLowerCase() + " " + row.searchText
-    rows.push(row)
+    var row = prepareSavedItemRow(values[i], true)
+    if (row) rows.push(row)
+  }
+  return rows
+}
+
+function prepareListRows(store, listId) {
+  var items = listItems(store, listId)
+  if (items.length === 0) return []
+  var pinnedSet = Object.create(null)
+  var pinned = Array.isArray(store.pinned) ? store.pinned : []
+  for (var p = 0; p < pinned.length; p++) {
+    if (typeof pinned[p] === "string") pinnedSet[pinned[p]] = true
+  }
+  var rows = []
+  for (var i = 0; i < items.length && i < maxListItems; i++) {
+    var item = items[i]
+    var row = prepareSavedItemRow(item, pinnedSet[item.id] === true)
+    if (row) rows.push(row)
   }
   return rows
 }
@@ -2234,6 +2298,8 @@ if (typeof module !== "undefined") {
     serializeStore: serializeStore,
     storePins: storePins,
     findSavedItem: findSavedItem,
+    findSavedItemById: findSavedItemById,
+    findList: findList,
     pinEntry: pinEntry,
     pinItem: pinItem,
     unpinItem: unpinItem,
@@ -2252,8 +2318,11 @@ if (typeof module !== "undefined") {
     releasedImagePaths: releasedImagePaths,
     removePinnedFromHistory: removePinnedFromHistory,
     preparePins: preparePins,
+    prepareListRows: prepareListRows,
     clearHistoryMessage: clearHistoryMessage,
+    tabCountLabel: tabCountLabel,
     entryCountLabel: entryCountLabel,
+    listEmptyText: listEmptyText,
     previewCaption: previewCaption,
     entryText: entryText,
     textPreview: textPreview,

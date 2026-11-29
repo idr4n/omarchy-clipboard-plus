@@ -48,6 +48,20 @@ Item {
   property string pinsImageDirectory: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-plus-pins"
   property var store: ClipboardHistory.emptyStore()
   readonly property var pins: ClipboardHistory.storePins(root.store)
+  readonly property bool hasLists: root.store.lists.length > 0
+  property string activeListId: ""
+  readonly property var activeList: ClipboardHistory.findList(root.store, root.activeListId)
+  readonly property var preparedList: root.activeList
+    ? ClipboardHistory.prepareListRows(root.store, root.activeListId)
+    : []
+  readonly property string searchPlaceholder: root.activeList
+    ? "Search " + root.activeList.name + "…"
+    : "Search clipboard…"
+  readonly property var activeListEmpty: root.activeList
+    ? ClipboardHistory.listEmptyText(root.activeList.name, root.filterText, root.typeFilter, root.activeList.items.length)
+    : null
+  readonly property string emptyTitle: root.activeListEmpty ? root.activeListEmpty.title : root.emptyHistoryText()
+  readonly property string emptyDetail: root.activeListEmpty ? root.activeListEmpty.detail : ""
   property string pinsStatus: "loading"
   property string pinsError: ""
   property bool pinsBusy: false
@@ -69,20 +83,20 @@ Item {
   readonly property int pinImageTimeout: 30000
   readonly property var preparedPins: ClipboardHistory.preparePins(root.pins)
   readonly property var pinnedKeys: ClipboardHistory.pinnedKeySet(root.pins)
-  readonly property var pinEntries: root.pins.map(function(pin) { return pin.entry })
   property int pinnedMatchCount: 0
   property int recentMatchCount: 0
-  property string renamePinKey: ""
+  property string renameItemId: ""
   property string renameInitial: ""
   property string renameDefault: ""
   property string renameText: ""
   property bool renameSelectAll: false
   property var renameField: null
   property bool displayRebuildDeferred: false
-  readonly property bool renaming: root.renamePinKey !== ""
-  readonly property int renamePinIndex: root.renaming ? ClipboardHistory.findPinByKey(root.pins, root.renamePinKey) : -1
+  readonly property bool renaming: root.renameItemId !== ""
   property string confirmKind: "clear"
-  property string confirmPinKey: ""
+  property string confirmItemId: ""
+  property string confirmListId: ""
+  property string confirmListName: ""
 
   property bool actionsOpen: false
   property bool actionsFromEditor: false
@@ -92,9 +106,9 @@ Item {
   property var actionsHistory: null
   property var actionsEntry: null
   property int actionsHistoryIndex: -1
-  property bool actionsPinned: false
-  property var actionsPins: null
-  property int actionsPinIndex: -1
+  property bool actionsStored: false
+  property var actionsStore: null
+  property string actionsItemId: ""
   readonly property var matchingActions: ClipboardHistory.filterActions(root.actionsCatalog, root.actionsQuery)
 
   readonly property var textActions: [
@@ -213,6 +227,7 @@ Item {
   readonly property var filterIcons: ({ all: "", text: "text", links: "link", images: "image", colors: "color" })
 
   onTypeFilterChanged: Qt.callLater(root.ensureActiveFilterVisible)
+  onActiveListIdChanged: Qt.callLater(root.ensureActiveTabVisible)
 
   // Hugeicons stroke-rounded icon from Icons.js, rendered as an SVG image on its 24-unit
   // grid at the item's device-pixel size. An Image, unlike a Shape, is clipped by every
@@ -298,6 +313,70 @@ Item {
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: root.setTypeFilter(pill.filter)
+    }
+  }
+
+  component TabChip: Rectangle {
+    id: tab
+    property string listId: ""
+    property string label: ""
+    property string countLabel: ""
+    readonly property bool current: root.activeListId === tab.listId
+    readonly property color contentColor: current ? root.selectedText : root.foreground
+    readonly property real horizontalPadding: Style.space(8)
+    readonly property real maxLabelWidth: Style.space(140)
+    readonly property real labelWidth: Math.min(tabName.implicitWidth, maxLabelWidth)
+    readonly property bool showCount: current && countLabel !== ""
+
+    implicitWidth: labelWidth + (showCount ? tabCount.implicitWidth : 0) + horizontalPadding * 2
+    implicitHeight: root.countHeaderHeight
+    radius: Math.min(height / 2, root.innerRadius)
+    color: current ? root.selectedBackground
+      : tabMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.selectedText)
+      : "transparent"
+
+    Row {
+      anchors.centerIn: parent
+      height: parent.height
+      spacing: 0
+
+      Text {
+        id: tabName
+        width: tab.labelWidth
+        height: parent.height
+        text: tab.label
+        textFormat: Text.PlainText
+        color: tab.contentColor
+        opacity: tab.current ? 1 : 0.5
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: tab.current
+        font.letterSpacing: root.captionLetterSpacing
+        elide: Text.ElideRight
+        verticalAlignment: Text.AlignVCenter
+      }
+
+      Text {
+        id: tabCount
+        visible: tab.showCount
+        height: parent.height
+        text: tab.showCount ? " · " + tab.countLabel : ""
+        textFormat: Text.PlainText
+        color: tab.contentColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        font.letterSpacing: root.captionLetterSpacing
+        verticalAlignment: Text.AlignVCenter
+      }
+    }
+
+    MouseArea {
+      id: tabMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.selectTab(tab.listId)
     }
   }
 
@@ -401,7 +480,8 @@ Item {
     id: ordinalMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.heading
-    text: "00"
+    // A full list shows up to 100 ordinals; the Clipboard tab stays within two digits.
+    text: displayModel.count - root.pinnedMatchCount >= 100 ? "000" : "00"
   }
 
   function open(payloadJson) {
@@ -413,6 +493,7 @@ Item {
     root.closeActions(false)
     root.cancelEditedHistoryAction()
     root.opened = true
+    root.activeListId = ""
     root.filterText = ""
     root.typeFilter = "all"
     root.selectedIndex = 0
@@ -425,6 +506,7 @@ Item {
     root.disarmPointer()
     root.rebuildDisplay()
     root.startPinsRead()
+    Qt.callLater(root.ensureActiveTabVisible)
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -609,6 +691,7 @@ Item {
   }
 
   function requestClearHistory() {
+    if (root.activeListId) return
     if (root.historyActionBlocked()) return
     if (root.historyStatus !== "ok"
         && root.historyStatus !== "oversized"
@@ -616,14 +699,18 @@ Item {
       return
     if (root.history.length === 0 && root.historyStatus === "ok") return
     root.confirmKind = "clear"
-    root.confirmPinKey = ""
+    root.confirmItemId = ""
+    root.confirmListId = ""
+    root.confirmListName = ""
     clearConfirm.selectedIndex = 1
     root.clearConfirmOpen = true
   }
 
   function cancelClearHistory(refocus) {
     root.clearConfirmOpen = false
-    root.confirmPinKey = ""
+    root.confirmItemId = ""
+    root.confirmListId = ""
+    root.confirmListName = ""
     root.disarmPointer()
     if (refocus === undefined || refocus)
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -644,19 +731,30 @@ Item {
   }
 
   function confirmDialogAccepted() {
-    if (root.confirmKind !== "unpin") {
-      root.confirmClearHistory()
+    if (root.confirmKind === "list-remove") {
+      var listId = root.confirmListId
+      var itemId = root.confirmItemId
+      root.cancelClearHistory()
+      root.removeListItem(listId, itemId)
       return
     }
-    var pinIndex = ClipboardHistory.findPinByKey(root.pins, root.confirmPinKey)
-    root.cancelClearHistory()
-    if (pinIndex >= 0) root.unpinPinIndex(pinIndex, true)
+    if (root.confirmKind === "unpin") {
+      var unpinId = root.confirmItemId
+      root.cancelClearHistory()
+      if (root.storedItem(unpinId)) root.unpinStoredItem(unpinId, true)
+      return
+    }
+    root.confirmClearHistory()
   }
 
   function removeDisplayIndex(index) {
     if (index < 0 || index >= displayModel.count) return
     var row = displayModel.get(index)
-    if (row.pinned) {
+    if (root.activeList) {
+      root.requestRemoveFromList(row)
+      return
+    }
+    if (row.stored) {
       root.requestDeletePinned(row)
       return
     }
@@ -700,16 +798,33 @@ Item {
       return
     }
     root.displayRebuildDeferred = false
-    var sections = ClipboardHistory.displaySections(root.preparedPins, root.preparedHistory, root.filterText,
-      root.displayLimit, root.typeFilter, root.pinnedKeys)
-    var rows = sections.pinned.concat(sections.recent)
-    var sectioned = sections.pinned.length > 0
+    var rows
+    var sectioned = false
+    var pinnedCount = 0
+    var recentCount = 0
+    var total = 0
+
+    if (root.activeList) {
+      rows = ClipboardHistory.displayRows(
+        root.preparedList, root.filterText, ClipboardHistory.maxListItems, root.typeFilter
+      )
+      recentCount = rows.length
+      total = rows.length
+    } else {
+      var sections = ClipboardHistory.displaySections(root.preparedPins, root.preparedHistory, root.filterText,
+        root.displayLimit, root.typeFilter, root.pinnedKeys)
+      rows = sections.pinned.concat(sections.recent)
+      sectioned = sections.pinned.length > 0
+      pinnedCount = sections.pinned.length
+      recentCount = sections.recentCount
+      total = sections.total
+    }
 
     // Empty the model before any count that delegates or captions bind to changes.
     displayModel.clear()
-    root.pinnedMatchCount = sections.pinned.length
-    root.recentMatchCount = sections.recentCount
-    root.matchCount = sections.total
+    root.pinnedMatchCount = pinnedCount
+    root.recentMatchCount = recentCount
+    root.matchCount = total
 
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i]
@@ -730,8 +845,9 @@ Item {
         path: row.path,
         mime: row.mime,
         historyIndex: row.index,
+        stored: row.stored,
+        itemId: row.itemId,
         pinned: row.pinned,
-        pinIndex: row.pinIndex,
         section: sectioned ? (row.pinned ? "pinned" : "recent") : ""
       })
     }
@@ -805,6 +921,61 @@ Item {
     root.setTypeFilter(root.typeFilters[(index + delta + root.typeFilters.length) % root.typeFilters.length])
   }
 
+  function activeListIndex() {
+    if (!root.activeListId) return -1
+    var lists = root.store.lists
+    for (var i = 0; i < lists.length; i++) {
+      if (lists[i].id === root.activeListId) return i
+    }
+    return -1
+  }
+
+  function ensureActiveTabVisible() {
+    if (!root.hasLists) return
+    // Switching resizes the old and new chips; position against the settled layout.
+    tabRow.forceLayout()
+    var index = root.activeListIndex()
+    var button = index < 0 ? clipboardTab : listTabRepeater.itemAt(index)
+    if (!button) return
+    var maxX = Math.max(0, tabBar.contentWidth - tabBar.width)
+    var nextX = Math.min(tabBar.contentX, maxX)
+    if (button.x < nextX) nextX = button.x
+    else if (button.x + button.width > nextX + tabBar.width)
+      nextX = button.x + button.width - tabBar.width
+    tabBar.contentX = Math.max(0, Math.min(nextX, maxX))
+  }
+
+  function selectTab(listId) {
+    var nextId = String(listId || "")
+    if (nextId && !ClipboardHistory.findList(root.store, nextId)) return
+    root.displayRebuildDeferred = false
+    root.cancelRename(false)
+    if (root.clearConfirmOpen) root.cancelClearHistory(false)
+    root.invalidateEntryActions()
+    root.activeListId = nextId
+    root.selectedIndex = 0
+    root.cursorActive = true
+    root.disarmPointer()
+    root.rebuildDisplay()
+    root.ensureActiveTabVisible()
+    Qt.callLater(function() {
+      root.ensureActiveTabVisible()
+      if (root.opened && !root.actionsOpen && !root.externalBusy && !root.editorOpen)
+        keyCatcher.forceActiveFocus()
+    })
+  }
+
+  function cycleTab(delta) {
+    var lists = root.store.lists
+    if (lists.length === 0) return
+    var step = Number(delta) || 0
+    if (step === 0) return
+    var count = lists.length + 1
+    var current = root.activeListIndex() + 1
+    var next = ((current + step) % count + count) % count
+    root.selectTab(next === 0 ? "" : lists[next - 1].id)
+  }
+
   function disarmPointer() {
     pointerGate.reset()
   }
@@ -830,8 +1001,12 @@ Item {
     root.openSelected(displayModel.get(index))
   }
 
+  function storedItem(itemId) {
+    return ClipboardHistory.findSavedItemById(root.store, itemId)
+  }
+
   function applySelected(row) {
-    if (row && row.pinned) {
+    if (row && row.stored) {
       root.usePinnedRow(row, "paste")
       return
     }
@@ -846,7 +1021,7 @@ Item {
   }
 
   function copySelected(row) {
-    if (row && row.pinned) {
+    if (row && row.stored) {
       root.usePinnedRow(row, "copy")
       return
     }
@@ -861,7 +1036,7 @@ Item {
   }
 
   function openSelected(row) {
-    if (row && row.pinned) {
+    if (row && row.stored) {
       root.usePinnedRow(row, "open")
       return
     }
@@ -871,13 +1046,13 @@ Item {
     Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
   }
 
-  // A pin's stored payload, never a history index: pinned entries may have left
+  // A saved item's stored payload, never a history index: saved entries may have left
   // history. Text reaches the worker on stdin only, never as an argument; images
-  // use the stock file helper with the pin's validated private copy.
+  // use the stock file helper with the item's validated private copy.
   function usePinnedRow(row, mode) {
-    var pin = root.pins[row.pinIndex]
-    if (!pin) return
-    var entry = pin.entry
+    var item = root.storedItem(row && row.itemId)
+    if (!item) return
+    var entry = item.entry
     if (entry.type === "image") {
       if (!root.validActionPath(entry.path)) {
         root.reportPinError("Pinned image path is invalid")
@@ -906,9 +1081,12 @@ Item {
   }
 
   function rowText(row) {
-    return row.pinned
-      ? ClipboardHistory.entryText(root.pinEntries, row.pinIndex)
-      : ClipboardHistory.entryText(root.history, row.historyIndex)
+    if (!row) return ""
+    if (row.stored) {
+      var item = root.storedItem(row.itemId)
+      return item ? ClipboardHistory.entryText([item.entry], 0) : ""
+    }
+    return ClipboardHistory.entryText(root.history, row.historyIndex)
   }
 
   function invalidateEntryActions() {
@@ -937,19 +1115,27 @@ Item {
     } else {
       var row = root.selectedRow()
       if (!row) return
-      if (row.pinned) {
-        root.actionsPinned = true
-        root.actionsPins = root.pins
-        root.actionsPinIndex = row.pinIndex
+      var activeList = root.activeList
+      if (row.stored) {
+        if (!root.storedItem(row.itemId)) return
+        root.actionsStored = true
+        root.actionsStore = root.store
+        root.actionsItemId = row.itemId
       } else {
         if (root.historyActionBlocked() || root.historyStatus !== "ok") return
-        root.actionsPinned = false
+        root.actionsStored = false
         root.actionsHistory = root.history
         root.actionsHistoryIndex = row.historyIndex
         root.actionsEntry = root.history[row.historyIndex]
       }
       catalog = []
-      if (row.pinned) {
+      if (activeList) {
+        if (row.pinned)
+          catalog.push({ id: "unpin", label: "Unpin", aliases: ["remove pin unstick"], shortcut: "Ctrl+P" })
+        else if (row.entryType !== "oversized")
+          catalog.push({ id: "pin", label: "Pin", aliases: ["keep favorite stick"], shortcut: "Ctrl+P" })
+        catalog.push({ id: "rename", label: "Rename…", aliases: ["name title label"], shortcut: "F2" })
+      } else if (row.pinned) {
         catalog.push({ id: "unpin", label: "Unpin", aliases: ["remove pin unstick"], shortcut: "Ctrl+P" })
         catalog.push({ id: "rename-pin", label: "Rename pin…", aliases: ["name title label"], shortcut: "F2" })
       } else if (row.entryType !== "oversized") {
@@ -980,9 +1166,11 @@ Item {
           catalog.push({ id: "edit", label: "Edit text", aliases: ["modify"], shortcut: "Ctrl+E" })
         catalog = catalog.concat(root.textActions)
       }
-      catalog.push(row.pinned
-        ? { id: "remove", label: "Delete pinned entry", aliases: ["remove unpin"], shortcut: "Delete", destructive: true }
-        : { id: "remove", label: "Remove entry", aliases: ["delete"], shortcut: "Delete", destructive: true })
+      catalog.push(activeList
+        ? { id: "remove", label: "Remove from " + activeList.name, aliases: ["delete remove list"], shortcut: "Delete", destructive: true }
+        : row.pinned
+          ? { id: "remove", label: "Delete pinned entry", aliases: ["remove unpin"], shortcut: "Delete", destructive: true }
+          : { id: "remove", label: "Remove entry", aliases: ["delete"], shortcut: "Delete", destructive: true })
     }
     root.actionsQuery = ""
     root.actionsCatalog = catalog
@@ -1003,9 +1191,9 @@ Item {
     root.actionsHistory = null
     root.actionsEntry = null
     root.actionsHistoryIndex = -1
-    root.actionsPinned = false
-    root.actionsPins = null
-    root.actionsPinIndex = -1
+    root.actionsStored = false
+    root.actionsStore = null
+    root.actionsItemId = ""
     root.disarmPointer()
     if (restoreFocus === false) return
     Qt.callLater(function() {
@@ -1039,9 +1227,9 @@ Item {
         root.closeActions()
         return
       }
-    } else if (!row || !!row.pinned !== root.actionsPinned
-        || (root.actionsPinned
-          ? root.actionsPins !== root.pins || root.actionsPinIndex !== row.pinIndex
+    } else if (!row || !!row.stored !== root.actionsStored
+        || (root.actionsStored
+          ? root.actionsStore !== root.store || root.actionsItemId !== row.itemId || !root.storedItem(row.itemId)
           : root.actionsHistory !== root.history
             || root.actionsHistoryIndex !== row.historyIndex
             || root.actionsEntry !== root.history[row.historyIndex]
@@ -1057,7 +1245,7 @@ Item {
       if (action === "paste" || action === "copy") root.finishEditing(action === "copy")
     } else if (action === "pin" || action === "unpin" || action === "pin-with-name") {
       root.togglePinAt(root.selectedIndex, action === "pin-with-name")
-    } else if (action === "rename-pin") {
+    } else if (action === "rename-pin" || action === "rename") {
       // closeActions above defers its focus restore to restoreFocus(), which
       // returns focus to the rename field once it exists.
       root.startRename()
@@ -1369,8 +1557,9 @@ Item {
     root.expandedTotalLength = 0
 
     if (root.expandedKind === "text") {
-      var preview = row.pinned
-        ? ClipboardHistory.textPreview(root.pinEntries, row.pinIndex, 65536)
+      var item = row.stored ? root.storedItem(row.itemId) : null
+      var preview = row.stored
+        ? ClipboardHistory.textPreview(item ? [item.entry] : [], 0, 65536)
         : ClipboardHistory.textPreview(root.history, row.historyIndex, 65536)
       root.expandedText = preview.text
       root.expandedTruncated = preview.truncated
@@ -1595,9 +1784,28 @@ Item {
   // Rebuild only after the assignment has completed, so every binding derived from
   // the store (pins, prepared rows, hidden keys) is current.
   function setStore(next) {
+    var listVanished = root.activeListId !== "" && !ClipboardHistory.findList(next, root.activeListId)
+    if (listVanished) {
+      root.activeListId = ""
+      root.selectedIndex = 0
+      root.cursorActive = true
+    }
     root.store = next
     root.invalidateEntryActions()
-    if (root.renaming && ClipboardHistory.findPinByKey(root.pins, root.renamePinKey) < 0) root.cancelRename(true)
+    // A rename ends once its row leaves the current view, even if the item is kept elsewhere.
+    if (root.renaming) {
+      var view = root.activeList ? root.activeList.items : next.pinned
+      if (listVanished || view.indexOf(root.renameItemId) < 0) {
+        root.displayRebuildDeferred = false
+        root.cancelRename(true)
+      }
+    }
+    if (root.clearConfirmOpen && root.confirmKind === "list-remove") {
+      var list = ClipboardHistory.findList(next, root.confirmListId)
+      if (!list || list.items.indexOf(root.confirmItemId) < 0) root.cancelClearHistory()
+    } else if (root.clearConfirmOpen && root.confirmKind === "unpin" && next.pinned.indexOf(root.confirmItemId) < 0) {
+      root.cancelClearHistory()
+    }
     if (root.opened) root.rebuildDisplay()
   }
 
@@ -1738,8 +1946,25 @@ Item {
     root.cursorActive = true
     root.selectedIndex = index
     var row = displayModel.get(index)
-    if (row.pinned && !rename) root.unpinPinIndex(row.pinIndex, false)
-    else root.pinRow(row, rename)
+    if (row.pinned && !rename) {
+      root.unpinStoredItem(row.itemId, false)
+      return
+    }
+    if (row.stored) {
+      if (row.pinned) {
+        if (rename) root.startRename()
+        return
+      }
+      if (root.pinsActionBlocked()) return
+      var pinned = ClipboardHistory.pinItem(root.store, row.itemId)
+      if (pinned.status !== "ok") {
+        root.reportPinError(root.pinAddErrorMessage(pinned.status))
+        return
+      }
+      root.writePinnedStore(pinned.store, "", rename)
+      return
+    }
+    root.pinRow(row, rename)
   }
 
   function pinAddErrorMessage(status) {
@@ -1752,10 +1977,9 @@ Item {
   }
 
   function writePinnedStore(nextStore, copy, rename) {
-    var addedPins = ClipboardHistory.storePins(nextStore)
-    var key = addedPins.length > 0 ? ClipboardHistory.pinKey(addedPins[0]) : ""
+    var itemId = nextStore.pinned.length > 0 ? nextStore.pinned[0] : ""
     root.writePins(nextStore, function() {
-      var found = root.selectPinKey(key)
+      var found = root.selectStoredItem(itemId)
       // Rename only the visible new pin, and only when nothing else has taken over.
       if (rename && found && root.opened && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
           && !root.externalBusy && !root.previewExpanded)
@@ -1836,11 +2060,11 @@ Item {
     root.writePinnedStore(added.store, copy, rename)
   }
 
-  function selectPinKey(key) {
-    var pinIndex = ClipboardHistory.findPinByKey(root.pins, key)
+  function selectStoredItem(itemId) {
+    if (!itemId) return false
     for (var i = 0; i < displayModel.count; i++) {
       var row = displayModel.get(i)
-      if (row.pinned && row.pinIndex === pinIndex) {
+      if (row.stored && row.itemId === itemId) {
         root.cursorActive = true
         root.selectedIndex = i
         resultList.positionViewAtIndex(i, ListView.Contain)
@@ -1850,17 +2074,17 @@ Item {
     return false
   }
 
-  function unpinPinIndex(index, removeHistory) {
+  function unpinStoredItem(itemId, removeHistory) {
     if (root.pinsActionBlocked()) return
-    var pin = root.pins[index]
-    if (!pin) return
-    var unpinned = ClipboardHistory.unpinItem(root.store, pin.id)
+    var item = root.storedItem(itemId)
+    if (!item || root.store.pinned.indexOf(itemId) < 0) return
+    var unpinned = ClipboardHistory.unpinItem(root.store, itemId)
     if (unpinned.status !== "ok") {
       root.reportPinError("Could not save pinned entries")
       return
     }
     root.writePins(unpinned.store, function() {
-      if (removeHistory) root.removeHistoryCopies(pin)
+      if (removeHistory) root.removeHistoryCopies(item)
     }, null)
   }
 
@@ -1883,40 +2107,71 @@ Item {
 
   function requestDeletePinned(row) {
     if (root.pinsActionBlocked()) return
-    var pin = root.pins[row.pinIndex]
-    if (!pin) return
+    var item = root.storedItem(row && row.itemId)
+    if (!item || root.store.pinned.indexOf(item.id) < 0) return
     root.cancelRename(false)
     root.closeActions(false)
     root.confirmKind = "unpin"
-    root.confirmPinKey = ClipboardHistory.pinKey(pin)
+    root.confirmItemId = item.id
+    root.confirmListId = ""
+    root.confirmListName = ""
     clearConfirm.selectedIndex = 1
     root.clearConfirmOpen = true
+  }
+
+  function requestRemoveFromList(row) {
+    var list = root.activeList
+    if (!list || !row || !row.stored) return
+    if (root.pinsActionBlocked()) return
+    if (!root.storedItem(row.itemId)) return
+    root.cancelRename(false)
+    root.closeActions(false)
+    root.confirmKind = "list-remove"
+    root.confirmItemId = row.itemId
+    root.confirmListId = list.id
+    root.confirmListName = list.name
+    clearConfirm.selectedIndex = 1
+    root.clearConfirmOpen = true
+  }
+
+  function removeListItem(listId, itemId) {
+    var list = ClipboardHistory.findList(root.store, listId)
+    if (!list || list.items.indexOf(itemId) < 0) return
+    if (root.pinsActionBlocked()) return
+    var removed = ClipboardHistory.removeFromList(root.store, listId, itemId)
+    if (removed.status !== "ok") {
+      root.reportPinError("Could not save pinned entries")
+      return
+    }
+    root.writePins(removed.store, function() {
+      if (displayModel.count === 0) root.cursorActive = false
+    }, null)
   }
 
   function startRename() {
     var row = root.selectedRow()
     if (!row) return
-    if (!row.pinned) {
+    if (!row.stored) {
       root.reportPinError("Only pinned entries can be renamed; Ctrl+P pins the selected entry")
       return
     }
     if (root.pinsActionBlocked()) return
-    var pin = root.pins[row.pinIndex]
-    if (!pin) return
+    var item = root.storedItem(row.itemId)
+    if (!item) return
     root.closeActions(false)
     if (root.previewExpanded) root.previewExpanded = false
     root.historyError = ""
     root.renameDefault = ClipboardHistory.normalizePinName(row.previewText)
-    root.renameInitial = pin.name ? pin.name : root.renameDefault
+    root.renameInitial = item.name ? item.name : root.renameDefault
     root.renameText = root.renameInitial
     root.renameSelectAll = true
-    root.renamePinKey = ClipboardHistory.pinKey(pin)
+    root.renameItemId = item.id
     resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
   }
 
   function cancelRename(refocus) {
     if (!root.renaming) return
-    root.renamePinKey = ""
+    root.renameItemId = ""
     root.renameText = ""
     root.renameInitial = ""
     root.renameDefault = ""
@@ -1929,18 +2184,18 @@ Item {
   // Renaming never changes the payload; an empty name restores the default title.
   function commitRename(text) {
     if (!root.renaming) return
-    var index = root.renamePinIndex
+    var itemId = root.renameItemId
     var initial = root.renameInitial
     var defaultTitle = root.renameDefault
     root.cancelRename(true)
-    var pin = root.pins[index]
-    if (!pin) return
+    var item = root.storedItem(itemId)
+    if (!item) return
     var name = ClipboardHistory.normalizePinName(text)
     if (name === initial) return
     // Text equal to the default title stores no custom name.
     if (name === defaultTitle) name = ""
-    if (name === String(pin.name || "")) return
-    var renamed = ClipboardHistory.renameItem(root.store, pin.id, name)
+    if (name === String(item.name || "")) return
+    var renamed = ClipboardHistory.renameItem(root.store, item.id, name)
     if (renamed.status === "ok") root.writePins(renamed.store, null, null)
   }
 
@@ -2271,12 +2526,19 @@ Item {
           } else if (event.key === Qt.Key_F2) {
             root.startRename()
             event.accepted = true
+          } else if (root.hasLists && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)
+              && (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0) {
+            root.cycleTab(event.key === Qt.Key_Backtab || shift ? -1 : 1)
+            event.accepted = true
           } else if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
             event.accepted = true
           } else if (event.key === Qt.Key_Delete) {
-            if (shift) root.requestClearHistory()
-            else root.removeDisplayIndex(root.selectedIndex)
+            if (shift) {
+              if (!root.activeListId) root.requestClearHistory()
+            } else {
+              root.removeDisplayIndex(root.selectedIndex)
+            }
             event.accepted = true
           } else if (event.key === Qt.Key_Up) {
             root.select(-1)
@@ -2313,10 +2575,12 @@ Item {
           anchors.fill: parent
           opened: root.clearConfirmOpen
           z: 10
-          message: root.confirmKind === "unpin"
-            ? "Delete this pinned entry? It is unpinned and removed from clipboard history."
-            : ClipboardHistory.clearHistoryMessage(root.pins.length)
-          confirmText: "Delete"
+          message: root.confirmKind === "list-remove"
+            ? "Remove from " + root.confirmListName + "?"
+            : root.confirmKind === "unpin"
+              ? "Delete this pinned entry? It is unpinned and removed from clipboard history."
+              : ClipboardHistory.clearHistoryMessage(root.pins.length)
+          confirmText: root.confirmKind === "list-remove" ? "Remove" : "Delete"
           background: root.background
           foreground: root.foreground
           scrim: root.scrim
@@ -2374,7 +2638,7 @@ Item {
               anchors.rightMargin: Style.space(10)
               anchors.top: parent.top
               anchors.bottom: parent.bottom
-              text: root.filterText || "Search clipboard…"
+              text: root.filterText || root.searchPlaceholder
               textFormat: Text.PlainText
               color: root.foreground
               opacity: root.filterText ? 1 : 0.58
@@ -2435,21 +2699,69 @@ Item {
               height: parent.height
               spacing: root.contentSpacing
 
-              Text {
+              Item {
                 width: parent.width
                 height: root.countHeaderHeight
-                leftPadding: Style.space(4)
-                text: root.historyStatus === "ok" || displayModel.count > 0
-                  ? ClipboardHistory.entryCountLabel(displayModel.count, root.matchCount)
-                  : ""
-                textFormat: Text.PlainText
-                color: root.foreground
-                opacity: 0.5
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.letterSpacing: root.captionLetterSpacing
-                elide: Text.ElideRight
-                verticalAlignment: Text.AlignVCenter
+
+                Text {
+                  anchors.fill: parent
+                  visible: !root.hasLists
+                  leftPadding: Style.space(4)
+                  text: root.historyStatus === "ok" || displayModel.count > 0
+                    ? ClipboardHistory.entryCountLabel(displayModel.count, root.matchCount)
+                    : ""
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  opacity: 0.5
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.letterSpacing: root.captionLetterSpacing
+                  elide: Text.ElideRight
+                  verticalAlignment: Text.AlignVCenter
+                }
+
+                Flickable {
+                  id: tabBar
+                  anchors.fill: parent
+                  visible: root.hasLists
+                  contentWidth: tabRow.implicitWidth
+                  contentHeight: height
+                  flickableDirection: Flickable.HorizontalFlick
+                  boundsBehavior: Flickable.StopAtBounds
+                  interactive: contentWidth > width
+                  clip: true
+                  onWidthChanged: Qt.callLater(root.ensureActiveTabVisible)
+                  onContentWidthChanged: Qt.callLater(root.ensureActiveTabVisible)
+
+                  Row {
+                    id: tabRow
+                    height: parent.height
+                    spacing: Style.space(4)
+
+                    TabChip {
+                      id: clipboardTab
+                      listId: ""
+                      label: "CLIPBOARD"
+                      countLabel: root.activeListId === "" && (root.historyStatus === "ok" || displayModel.count > 0)
+                        ? ClipboardHistory.tabCountLabel(displayModel.count, root.matchCount)
+                        : ""
+                    }
+
+                    Repeater {
+                      id: listTabRepeater
+                      model: root.store.lists
+
+                      TabChip {
+                        required property var modelData
+                        listId: String(modelData.id || "")
+                        label: String(modelData.name || "").toUpperCase()
+                        countLabel: root.activeListId === listId
+                          ? ClipboardHistory.tabCountLabel(displayModel.count, root.matchCount)
+                          : ""
+                      }
+                    }
+                  }
+                }
               }
 
               ListView {
@@ -2506,12 +2818,13 @@ Item {
                   required property color swatchColor
                   required property string colorHex
                   required property string faviconHost
+                  required property bool stored
+                  required property string itemId
                   required property bool pinned
-                  required property int pinIndex
 
                   readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
                   readonly property color contentColor: hasCursor ? root.selectedText : root.foreground
-                  readonly property bool renamingRow: row.pinned && root.renaming && row.pinIndex === root.renamePinIndex
+                  readonly property bool renamingRow: row.stored && root.renaming && row.itemId === root.renameItemId
                   readonly property bool pinHover: !row.pinned && row.entryType !== "oversized" && !root.renaming
                     && (rowMouse.containsMouse || pinMouse.containsMouse)
 
@@ -2828,10 +3141,12 @@ Item {
                 anchors.top: parent.top
                 anchors.margins: previewPane.padding
                 text: !previewPane.activeRow ? ""
-                  : previewPane.activeRow.pinned
-                    ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.pinnedMatchCount, true)
-                    : ClipboardHistory.previewCaption(previewPane.activeRow.entryType,
-                      root.selectedIndex - root.pinnedMatchCount + 1, root.recentMatchCount, false)
+                  : root.activeList
+                    ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.matchCount, false)
+                    : previewPane.activeRow.pinned
+                      ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.pinnedMatchCount, true)
+                      : ClipboardHistory.previewCaption(previewPane.activeRow.entryType,
+                        root.selectedIndex - root.pinnedMatchCount + 1, root.recentMatchCount, false)
                 textFormat: Text.PlainText
                 color: root.foreground
                 opacity: 0.5
@@ -3001,14 +3316,30 @@ Item {
             }
 
             Text {
-              text: root.emptyHistoryText()
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Math.min(implicitWidth, contentArea.width)
+              text: root.emptyTitle
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.7
               font.family: root.fontFamily
               font.pixelSize: Style.font.title
               horizontalAlignment: Text.AlignHCenter
-              width: parent.width
+              elide: Text.ElideRight
+            }
+
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Math.min(implicitWidth, contentArea.width)
+              visible: root.emptyDetail !== ""
+              text: root.emptyDetail
+              textFormat: Text.PlainText
+              color: root.foreground
+              opacity: 0.5
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
             }
           }
         }
