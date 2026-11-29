@@ -2067,6 +2067,108 @@ function clearHistoryMessage(pinCount) {
   return "Delete clipboard history? " + count + (count === 1 ? " pinned entry is kept." : " pinned entries are kept.")
 }
 
+function itemListNames(store, itemId) {
+  var ids = itemListIds(store, itemId)
+  var names = []
+  for (var i = 0; i < ids.length; i++) {
+    var list = findList(store, ids[i])
+    if (list && typeof list.name === "string" && list.name) names.push(list.name)
+  }
+  return names
+}
+
+function membershipChipLabels(names) {
+  if (!Array.isArray(names) || names.length === 0) return []
+  if (names.length === 1) return [String(names[0])]
+  if (names.length === 2) return [String(names[0]), String(names[1])]
+  return [String(names[0]), "+" + (names.length - 1)]
+}
+
+function deleteListMessage(name, counts) {
+  var listName = String(name || "")
+  var values = counts && typeof counts === "object" ? counts : {}
+  var dropped = Math.max(0, Math.floor(Number(values.dropped) || 0))
+  var kept = Math.max(0, Math.floor(Number(values.kept) || 0))
+  var prefix = "Delete list " + listName + "? "
+  var suffix = " Clipboard history is not affected."
+  if (dropped === 0 && kept === 0) return prefix + "It is empty." + suffix
+  if (kept === 0) {
+    return prefix + (dropped === 1
+      ? "Its 1 saved item will be removed."
+      : "Its " + dropped + " saved items will be removed.") + suffix
+  }
+  if (dropped === 0) {
+    return prefix + (kept === 1
+      ? "Its 1 item is kept because it is also pinned or in another list."
+      : "Its " + kept + " items are kept because they are also pinned or in other lists.") + suffix
+  }
+  var removedPart = dropped === 1
+    ? "1 saved item will be removed"
+    : dropped + " saved items will be removed"
+  var keptPart = kept === 1
+    ? "1 that is also pinned or in another list is kept."
+    : kept + " that are also pinned or in other lists are kept."
+  return prefix + removedPart + "; " + keptPart + suffix
+}
+
+function listErrorMessage(status, listName) {
+  if (status === "name-empty") return "List names cannot be empty"
+  if (status === "name-too-long")
+    return "List names can have at most " + maxListNameLength + " characters"
+  if (status === "name-reserved")
+    return "“" + reservedListName + "” is reserved; choose another list name"
+  if (status === "name-taken") return "A list with that name already exists"
+  if (status === "lists-full")
+    return "List limit reached (" + maxLists + "); delete a list first"
+  if (status === "list-full") {
+    var target = typeof listName === "string" && listName.length > 0 ? listName : "List"
+    return target + " is full (" + maxListItems + " items); remove an item first"
+  }
+  if (status === "items-full")
+    return "Saved item limit reached (" + maxSavedItems + "); remove a saved item first"
+  if (status === "oversized") return "Saved items would exceed their size limit"
+  return "Could not update lists"
+}
+
+function listPickerRows(store, itemId, query) {
+  var lists = store && typeof store === "object" && Array.isArray(store.lists) ? store.lists : []
+  var id = typeof itemId === "string" ? itemId : ""
+  var rawQuery = typeof query === "string" ? query : ""
+  var candidate = normalizeListName(rawQuery)
+  var candidateLower = candidate.toLowerCase()
+  var terms = candidateLower ? candidateLower.split(/\s+/) : []
+  var rows = []
+  var exactMatch = false
+
+  for (var i = 0; i < lists.length; i++) {
+    var list = lists[i]
+    if (!list || typeof list !== "object" || typeof list.name !== "string") continue
+    var name = list.name
+    var lower = normalizeListName(name).toLowerCase()
+    if (candidateLower && lower === candidateLower) exactMatch = true
+    var matched = true
+    for (var t = 0; t < terms.length; t++) {
+      if (!actionTextMatches(name.toLowerCase(), terms[t])) {
+        matched = false
+        break
+      }
+    }
+    if (!matched) continue
+    var items = Array.isArray(list.items) ? list.items : []
+    rows.push({
+      listId: typeof list.id === "string" ? list.id : "",
+      name: name,
+      count: items.length,
+      checked: id !== "" && items.indexOf(id) >= 0
+    })
+  }
+
+  return {
+    rows: rows,
+    createName: candidate && !exactMatch ? candidate : ""
+  }
+}
+
 function actionTextMatches(text, term) {
   var offset = 0
   for (var i = 0; i < term.length; i++) {
@@ -2312,7 +2414,12 @@ if (typeof module !== "undefined") {
     addItemToList: addItemToList,
     removeFromList: removeFromList,
     itemListIds: itemListIds,
+    itemListNames: itemListNames,
     listItems: listItems,
+    listPickerRows: listPickerRows,
+    membershipChipLabels: membershipChipLabels,
+    deleteListMessage: deleteListMessage,
+    listErrorMessage: listErrorMessage,
     pinImagePath: pinImagePath,
     storeImageReferenced: storeImageReferenced,
     releasedImagePaths: releasedImagePaths,

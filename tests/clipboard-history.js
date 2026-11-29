@@ -8,7 +8,7 @@ const icons = require("../Icons.js");
 // 24-unit grid, so path data must stay plain SVG path commands (no quotes or markup).
 assert.equal(icons.viewBox, 24);
 assert.equal(icons.strokeWidth, 1.5);
-for (const name of ["search", "pin", "text", "link", "image", "color", "folder", "clipboard"]) {
+for (const name of ["search", "pin", "text", "link", "image", "color", "folder", "clipboard", "check", "add"]) {
   const paths = icons.paths[name];
   assert.ok(Array.isArray(paths) && paths.length >= 1 && paths.length <= 4, name);
   for (const path of paths) assert.match(path, /^M[-0-9. ,A-Za-z]+$/, name);
@@ -1833,5 +1833,169 @@ assert.deepEqual(history.listEmptyText("Work", "", "all", 4), { title: "No entri
 assert.deepEqual(history.listEmptyText(null, undefined, undefined, undefined), { title: " is empty", detail: "Press Ctrl+L on any entry to save it here" });
 assert.deepEqual(history.listEmptyText("Work", null, null, 2), { title: "No entries in Work", detail: "" });
 assert.equal(history.tabCountLabel(undefined, undefined), "0");
+
+// Slice 3 helpers: listPickerRows, itemListNames, membershipChipLabels, deleteListMessage, listErrorMessage, and create-and-add.
+{
+  let pickerStore = history.emptyStore();
+  assert.deepEqual(history.listPickerRows(pickerStore, "", ""), { rows: [], createName: "" });
+  assert.deepEqual(history.listPickerRows(pickerStore, "", "  First\tList\u0007 "), {
+    rows: [],
+    createName: "First List",
+  });
+  assert.deepEqual(history.listPickerRows(null, null, null), { rows: [], createName: "" });
+  assert.deepEqual(history.listPickerRows(pickerStore, "", 42), { rows: [], createName: "" });
+
+  pickerStore = history.createList(pickerStore, "Work", { createdAt, id: "lwork" }).store;
+  pickerStore = history.createList(pickerStore, "SSH Keys", { createdAt, id: "lssh" }).store;
+  pickerStore = history.createList(pickerStore, "Design Tokens", { createdAt, id: "ldes" }).store;
+  pickerStore = history.addEntryToList(pickerStore, "lwork", "alpha item", { savedAt, id: "ia" }).store;
+  pickerStore = history.addEntryToList(pickerStore, "lwork", "beta item", { savedAt, id: "ib" }).store;
+  pickerStore = history.addItemToList(pickerStore, "ldes", "ia").store;
+  deepFreeze(pickerStore);
+
+  // Creation order, item counts, and checked status.
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", ""), {
+    rows: [
+      { listId: "lwork", name: "Work", count: 2, checked: true },
+      { listId: "lssh", name: "SSH Keys", count: 0, checked: false },
+      { listId: "ldes", name: "Design Tokens", count: 1, checked: true },
+    ],
+    createName: "",
+  });
+  assert.deepEqual(history.listPickerRows(pickerStore, "", "   \t\r\n\u0000 "), {
+    rows: [
+      { listId: "lwork", name: "Work", count: 2, checked: false },
+      { listId: "lssh", name: "SSH Keys", count: 0, checked: false },
+      { listId: "ldes", name: "Design Tokens", count: 1, checked: false },
+    ],
+    createName: "",
+  });
+
+  // Case-insensitive multi-term subsequence matching + createName when not an exact match.
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", "  sh\tky "), {
+    rows: [{ listId: "lssh", name: "SSH Keys", count: 0, checked: false }],
+    createName: "sh ky",
+  });
+  assert.deepEqual(history.listPickerRows(pickerStore, "ib", "dsn tkn"), {
+    rows: [{ listId: "ldes", name: "Design Tokens", count: 1, checked: false }],
+    createName: "dsn tkn",
+  });
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", "client ops"), {
+    rows: [],
+    createName: "client ops",
+  });
+
+  // Exact and case-insensitive matches (including normalized whitespace/control chars) suppress createName.
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", "Work"), {
+    rows: [{ listId: "lwork", name: "Work", count: 2, checked: true }],
+    createName: "",
+  });
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", "  wOrK\u0000\n "), {
+    rows: [{ listId: "lwork", name: "Work", count: 2, checked: true }],
+    createName: "",
+  });
+  assert.deepEqual(history.listPickerRows(pickerStore, "ia", "ssh\r\nkeys"), {
+    rows: [{ listId: "lssh", name: "SSH Keys", count: 0, checked: false }],
+    createName: "",
+  });
+
+  // Reserved and >40-char names still produce createName; validation happens on activation.
+  assert.equal(history.listPickerRows(pickerStore, "", "Clipboard").createName, "Clipboard");
+  const over40 = "x".repeat(history.maxListNameLength + 1);
+  assert.equal(history.listPickerRows(pickerStore, "", over40).createName, over40);
+
+  // itemListNames (in list creation order) and membershipChipLabels (0, 1, 2, 3, 5).
+  assert.deepEqual(history.itemListNames(pickerStore, "ia"), ["Work", "Design Tokens"]);
+  assert.deepEqual(history.itemListNames(pickerStore, "ib"), ["Work"]);
+  assert.deepEqual(history.itemListNames(pickerStore, "missing"), []);
+  assert.deepEqual(history.itemListNames(null, "ia"), []);
+
+  assert.deepEqual(history.membershipChipLabels([]), []);
+  assert.deepEqual(history.membershipChipLabels(null), []);
+  assert.deepEqual(history.membershipChipLabels(["Work"]), ["Work"]);
+  assert.deepEqual(history.membershipChipLabels(["Work", "SSH"]), ["Work", "SSH"]);
+  assert.deepEqual(history.membershipChipLabels(["Work", "SSH", "Design"]), ["Work", "+2"]);
+  assert.deepEqual(history.membershipChipLabels(["A", "B", "C", "D", "E"]), ["A", "+4"]);
+
+  // deleteListMessage: empty, all dropped (1, 4), all kept (1, 3), mixed (1+1, 1+2, 4+1, 4+2).
+  assert.equal(
+    history.deleteListMessage("Work", { total: 0, dropped: 0, kept: 0 }),
+    "Delete list Work? It is empty. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 4, dropped: 4, kept: 0 }),
+    "Delete list Work? Its 4 saved items will be removed. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 1, dropped: 1, kept: 0 }),
+    "Delete list Work? Its 1 saved item will be removed. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 3, dropped: 0, kept: 3 }),
+    "Delete list Work? Its 3 items are kept because they are also pinned or in other lists. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 1, dropped: 0, kept: 1 }),
+    "Delete list Work? Its 1 item is kept because it is also pinned or in another list. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 6, dropped: 4, kept: 2 }),
+    "Delete list Work? 4 saved items will be removed; 2 that are also pinned or in other lists are kept. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 3, dropped: 1, kept: 2 }),
+    "Delete list Work? 1 saved item will be removed; 2 that are also pinned or in other lists are kept. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 5, dropped: 4, kept: 1 }),
+    "Delete list Work? 4 saved items will be removed; 1 that is also pinned or in another list is kept. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", { total: 2, dropped: 1, kept: 1 }),
+    "Delete list Work? 1 saved item will be removed; 1 that is also pinned or in another list is kept. Clipboard history is not affected.",
+  );
+  assert.equal(
+    history.deleteListMessage("Work", null),
+    "Delete list Work? It is empty. Clipboard history is not affected.",
+  );
+
+  // listErrorMessage for every status and fallback.
+  assert.equal(history.listErrorMessage("name-empty"), "List names cannot be empty");
+  assert.equal(history.listErrorMessage("name-too-long"), "List names can have at most 40 characters");
+  assert.equal(history.listErrorMessage("name-reserved"), "“Clipboard” is reserved; choose another list name");
+  assert.equal(history.listErrorMessage("name-taken"), "A list with that name already exists");
+  assert.equal(history.listErrorMessage("lists-full"), "List limit reached (20); delete a list first");
+  assert.equal(history.listErrorMessage("list-full", "Work"), "Work is full (100 items); remove an item first");
+  assert.equal(history.listErrorMessage("list-full", ""), "List is full (100 items); remove an item first");
+  assert.equal(history.listErrorMessage("items-full"), "Saved item limit reached (300); remove a saved item first");
+  assert.equal(history.listErrorMessage("oversized"), "Saved items would exceed their size limit");
+  assert.equal(history.listErrorMessage("invalid"), "Could not update lists");
+  assert.equal(history.listErrorMessage("missing"), "Could not update lists");
+  assert.equal(history.listErrorMessage(undefined), "Could not update lists");
+
+  // Create-and-add composition: createList followed by addEntryToList / addItemToList on the resulting store.
+  const createdNew = history.createList(pickerStore, "  Client\tNotes ", { createdAt });
+  assert.equal(createdNew.status, "ok");
+  const addedFresh = history.addEntryToList(createdNew.store, createdNew.listId, "fresh client note", { savedAt });
+  assert.equal(addedFresh.status, "ok");
+  assert.equal(addedFresh.store.lists.length, 4);
+  assert.equal(addedFresh.store.lists[3].name, "Client Notes");
+  assert.deepEqual(addedFresh.store.lists[3].items, [addedFresh.itemId]);
+  const serializedFresh = history.serializeStore(addedFresh.store);
+  assert.equal(serializedFresh.status, "ok");
+  assert.deepEqual(history.parseStore(serializedFresh.text), {
+    status: "ok",
+    store: serializedFresh.store,
+    migrated: false,
+  });
+
+  // Create-and-add reusing an already saved item via addItemToList.
+  const createdForExisting = history.createList(pickerStore, "Shared", { createdAt });
+  assert.equal(createdForExisting.status, "ok");
+  const addedSaved = history.addItemToList(createdForExisting.store, createdForExisting.listId, "ia");
+  assert.equal(addedSaved.status, "ok");
+  assert.equal(addedSaved.store.items.length, pickerStore.items.length);
+  assert.deepEqual(history.itemListNames(addedSaved.store, "ia"), ["Work", "Design Tokens", "Shared"]);
+}
 
 console.log("clipboard history model: ok");
