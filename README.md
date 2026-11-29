@@ -4,7 +4,7 @@ A keyboard-first clipboard history overlay for Omarchy Quattro. Search and filte
 entries, preview text and images, and use contextual actions to transform text,
 work with colors, or edit an image without changing the original.
 
-![Clipboard Plus cover: the title, a short tagline, and the Ctrl+P and Ctrl+. shortcuts beside the overlay with a pinned color selected](preview.png)
+![Clipboard Plus cover: the title, a short tagline, and the Ctrl+P, Ctrl+L, and Ctrl+. shortcuts beside the overlay showing the Work list with a sunset image selected](preview.png)
 
 Clipboard Plus is a UI companion to Omarchy's built-in `omarchy.clipboard`
 plugin. It reads the same resident history and uses Omarchy's clipboard
@@ -237,6 +237,8 @@ appear at the end. Click `+` to create one. Click a tab or cycle with `Tab` /
 `Shift+Tab`. Opening the overlay always starts on Clipboard. Switching tabs
 keeps the query and type filter.
 
+![The Work list tab with a saved image, link, color, and text; the selected color shows its name, Brand blue, as the preview title and its Work and Design list chips](preview-lists.png)
+
 Press `Ctrl+Shift+L`, choose *All lists…* in Actions, or click the folder after
 `+` to see Clipboard and every list with their item counts. The check marks the
 current tab. Type to find a tab, then press `Enter` or click to open it. With
@@ -245,7 +247,7 @@ the highlighted list one tab at a time. `F2` renames a list and `Delete` asks
 before deleting it. Both return to the same search. Choose *New list…* or type
 a new name and choose *Create* to open a new empty list.
 
-![The Work list tab with a saved image, link, color, and text, and the selected image's Work and Design list chips](preview-lists.png)
+![The All lists card with Clipboard and the Work, SSH, Design, and Reading lists, their item counts, a check on the current Work tab, and a New list row](preview-all-lists.png)
 
 Press `Ctrl+L` on an entry or in its expanded preview to open *Save to list*.
 Type to fuzzy-match a list. A check marks each current membership. `Enter`
@@ -307,7 +309,7 @@ entry. Type to match action names and aliases, case-insensitively, including fuz
 abbreviations such as `cpy` for Copy or `brw url` for Open in browser. Multiple
 terms must all match the same action. This search never changes the history query.
 
-![Searchable Actions menu for a pinned color, with Unpin, Rename pin, and color commands](preview-actions.png)
+![Searchable Actions menu for a saved color in the Work list, with Pin, Save to list, Rename, and color commands](preview-actions.png)
 
 The menu shows only applicable actions:
 
