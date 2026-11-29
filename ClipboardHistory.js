@@ -326,7 +326,9 @@ function parseHistory(raw) {
   }
 }
 
-function addEntry(history, entry, limit) {
+// If the entry at trackedIndex survives deduplication and the cap, report its
+// new index. Validation creates fresh objects, even for identical records.
+function addEntry(history, entry, limit, trackedIndex) {
   var current = validateHistory(history, limit)
   if (current.status !== "ok") return current
   if (current.containsOversized)
@@ -342,6 +344,7 @@ function addEntry(history, entry, limit) {
   var key = entryKey(added.entry)
   var next = [added.entry]
   var aggregateTextLength = added.textLength
+  var retainedIndex = -1
 
   for (var i = 0; i < current.entries.length && next.length < max; i++) {
     var existing = checkedEntry(current.entries[i], false, true)
@@ -351,10 +354,13 @@ function addEntry(history, entry, limit) {
     if (existing.textLength > maxAggregateTextLength - aggregateTextLength)
       return historyResult("oversized", current.entries, current.truncated)
     aggregateTextLength += existing.textLength
+    if (i === trackedIndex) retainedIndex = next.length
     next.push(existing.entry)
   }
 
-  return historyResult("ok", next, current.truncated || i < current.entries.length)
+  var result = historyResult("ok", next, current.truncated || i < current.entries.length)
+  if (retainedIndex >= 0) result.retainedIndex = retainedIndex
+  return result
 }
 
 function serializeHistory(history, limit, trailingNewlines) {
@@ -810,13 +816,16 @@ function hiddenByPins(row, hiddenKeys) {
   return false
 }
 
+function rowLimit(limit) {
+  var max = limit === undefined || limit === null ? 50 : Number(limit)
+  return isNaN(max) ? 50 : Math.max(0, Math.ceil(max))
+}
+
 function displayRows(preparedRows, query, limit, typeFilter, hiddenKeys) {
   var values = Array.isArray(preparedRows) ? preparedRows : []
   var needle = String(query || "").trim().toLowerCase()
   var filter = normalizedTypeFilter(typeFilter)
-  var max = limit === undefined || limit === null ? 50 : Number(limit)
-  if (isNaN(max)) max = 50
-  max = Math.max(0, max)
+  var max = rowLimit(limit)
   if (max === 0) return []
 
   var rows = []
@@ -841,9 +850,8 @@ function matchCount(preparedRows, query, typeFilter, hiddenKeys) {
   return count
 }
 
-// Matching pins first (never capped; at most maxPins), then history rows that no
-// pin duplicates. The display limit applies to history; counts are complete.
-function displaySections(preparedPins, preparedHistory, query, limit, typeFilter, hiddenKeys) {
+// Count every list match, but hide history copies only for the displayed list rows.
+function displaySections(preparedPins, preparedHistory, query, limit, typeFilter, hiddenKeys, preparedListed) {
   var pins = Array.isArray(preparedPins) ? preparedPins : []
   var needle = String(query || "").trim().toLowerCase()
   var filter = normalizedTypeFilter(typeFilter)
@@ -851,18 +859,36 @@ function displaySections(preparedPins, preparedHistory, query, limit, typeFilter
   for (var i = 0; i < pins.length; i++) {
     if (rowMatches(pins[i], needle, filter)) pinned.push(pins[i])
   }
-  var recent = displayRows(preparedHistory, query, limit, typeFilter, hiddenKeys)
-  var recentCount = matchCount(preparedHistory, query, typeFilter, hiddenKeys)
+  var lists = []
+  var listsCount = 0
+  var recentHidden = hiddenKeys
+  if (needle && preparedListed && preparedListed.length) {
+    recentHidden = Object.create(hiddenKeys || null)
+    var max = rowLimit(limit)
+    for (var l = 0; l < preparedListed.length; l++) {
+      var row = preparedListed[l]
+      if (!rowMatches(row, needle, filter)) continue
+      listsCount++
+      if (lists.length >= max) continue
+      lists.push(row)
+      for (var k = 0; k < row.matchKeys.length; k++) recentHidden[row.matchKeys[k]] = true
+    }
+  }
+  var recent = displayRows(preparedHistory, query, limit, typeFilter, recentHidden)
+  var recentCount = matchCount(preparedHistory, query, typeFilter, recentHidden)
   return {
     pinned: pinned,
+    lists: lists,
+    listsCount: listsCount,
     recent: recent,
     recentCount: recentCount,
-    total: pinned.length + recentCount
+    total: pinned.length + listsCount + recentCount
   }
 }
 
 function sectionCaption(section, count) {
-  return (section === "pinned" ? "PINNED" : "RECENT") + " · " + Math.max(0, Math.floor(Number(count) || 0))
+  var label = section === "pinned" ? "PINNED" : (section === "lists" ? "LISTS" : "RECENT")
+  return label + " · " + Math.max(0, Math.floor(Number(count) || 0))
 }
 
 function tabCountLabel(shown, total) {
@@ -901,10 +927,10 @@ function listEmptyText(name, query, typeFilter, itemCount) {
 
 var entryTypeLabels = { text: "TEXT", oversized: "TEXT", link: "LINK", color: "COLOR", image: "IMAGE", file: "FILE" }
 
-// Pinned rows count within the pins (`TEXT · PINNED 1 OF 3`); history rows within Recent.
-function previewCaption(entryType, position, total, pinned) {
+function previewCaption(entryType, position, total, section) {
+  var prefix = section === "lists" ? "LISTS " : (section === "pinned" || section === true ? "PINNED " : "")
   var label = Object.prototype.hasOwnProperty.call(entryTypeLabels, entryType) ? entryTypeLabels[entryType] : "TEXT"
-  return label + " · " + (pinned ? "PINNED " : "") + Math.max(0, Math.floor(Number(position) || 0))
+  return label + " · " + prefix + Math.max(0, Math.floor(Number(position) || 0))
     + " OF " + Math.max(0, Math.floor(Number(total) || 0))
 }
 
@@ -2061,10 +2087,70 @@ function prepareListRows(store, listId) {
   return rows
 }
 
-function clearHistoryMessage(pinCount) {
-  var count = Math.max(0, Math.floor(Number(pinCount) || 0))
-  if (count === 0) return "Delete entire clipboard history?"
-  return "Delete clipboard history? " + count + (count === 1 ? " pinned entry is kept." : " pinned entries are kept.")
+function listSubtitleLabel(names) {
+  if (!names || !names.length) return ""
+  return names[0] + (names.length > 1 ? " +" + (names.length - 1) : "")
+}
+
+function prepareListedRows(store) {
+  if (!store || !Array.isArray(store.lists)) return []
+  var seen = Object.create(null)
+  var pinned = store.pinned || []
+  for (var p = 0; p < pinned.length; p++) seen[pinned[p]] = true
+  var rows = []
+  for (var l = 0; l < store.lists.length; l++) {
+    var list = store.lists[l]
+    var items = listItems(store, list && list.id)
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i]
+      if (seen[item.id]) continue
+      seen[item.id] = true
+      var row = prepareSavedItemRow(item, false)
+      if (row) {
+        row.listLabel = listSubtitleLabel(itemListNames(store, item.id))
+        rows.push(row)
+      }
+    }
+  }
+  return rows
+}
+
+function listedItemCount(store) {
+  if (!store || !Array.isArray(store.lists) || !Array.isArray(store.items)) return 0
+  var listed = new Set()
+  for (var list of store.lists) {
+    if (list && Array.isArray(list.items))
+      for (var id of list.items) listed.add(id)
+  }
+  for (var pinnedId of store.pinned || []) listed.delete(pinnedId)
+  var count = 0
+  for (var item of store.items) {
+    if (item && listed.delete(item.id)) count++
+  }
+  return count
+}
+
+function clearHistoryMessage(pinCount, listItemCount) {
+  var pins = Math.max(0, Math.floor(Number(pinCount) || 0))
+  var items = Math.max(0, Math.floor(Number(listItemCount) || 0))
+  var kept = []
+  if (pins) kept.push(pins + (pins === 1 ? " pinned entry" : " pinned entries"))
+  if (items) kept.push(items + (items === 1 ? " list item" : " list items"))
+  if (!kept.length) return "Delete entire clipboard history?"
+  return "Delete clipboard history? " + kept.join(" and ") + (pins + items === 1 ? " is kept." : " are kept.")
+}
+
+function footerHints(hasLists, dropLevel) {
+  var level = Number(dropLevel) || 0
+  var hints = []
+  if (level < 4) hints.push("Ctrl+J/K move")
+  if (level < 1) hints.push("Ctrl+Space expand")
+  if (level < 2) hints.push("Ctrl+E edit")
+  if (level < 5) hints.push("Ctrl+1–5 filter")
+  hints.push("Ctrl+P pin", "Ctrl+L list")
+  if (hasLists) hints.push("Tab lists")
+  hints.push("Enter paste", "Shift+Enter copy")
+  return hints.join(level >= 3 ? " · " : "  ·  ")
 }
 
 function itemListNames(store, itemId) {
@@ -2426,6 +2512,10 @@ if (typeof module !== "undefined") {
     removePinnedFromHistory: removePinnedFromHistory,
     preparePins: preparePins,
     prepareListRows: prepareListRows,
+    prepareListedRows: prepareListedRows,
+    listedItemCount: listedItemCount,
+    listSubtitleLabel: listSubtitleLabel,
+    footerHints: footerHints,
     clearHistoryMessage: clearHistoryMessage,
     tabCountLabel: tabCountLabel,
     entryCountLabel: entryCountLabel,

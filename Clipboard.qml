@@ -5,7 +5,6 @@ import QtQuick
 import QtQuick.Effects
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs as NativeDialogs
-import QtQuick.Effects
 import qs.Commons
 import qs.Ui
 import "ClipboardHistory.js" as ClipboardHistory
@@ -16,6 +15,8 @@ Item {
 
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
   property bool opened: false
+  property int openGeneration: 0
+  property int publishedImageGeneration: -1
   property string filterText: ""
   property string typeFilter: "all"
   property int selectedIndex: 0
@@ -82,8 +83,12 @@ Item {
   readonly property int pinsJobTimeout: 10000
   readonly property int pinImageTimeout: 30000
   readonly property var preparedPins: ClipboardHistory.preparePins(root.pins)
+  readonly property bool clipboardSearchActive: root.activeListId === "" && root.filterText.trim() !== ""
+  readonly property var preparedListed: root.clipboardSearchActive ? ClipboardHistory.prepareListedRows(root.store) : []
   readonly property var pinnedKeys: ClipboardHistory.pinnedKeySet(root.pins)
   property int pinnedMatchCount: 0
+  property int listsMatchCount: 0
+  property int listsShownCount: 0
   property int recentMatchCount: 0
   property string renameItemId: ""
   property string renameInitial: ""
@@ -92,6 +97,7 @@ Item {
   property bool renameSelectAll: false
   property var renameField: null
   property bool displayRebuildDeferred: false
+  property var deferredSelectionSource: null
   readonly property bool renaming: root.renameItemId !== ""
   property string confirmKind: "clear"
   property string confirmItemId: ""
@@ -209,6 +215,8 @@ Item {
     else if (root.listPickerSelectedIndex >= count) root.listPickerSelectedIndex = count - 1
   }
 
+  property var expandedSource: null
+  onPreviewExpandedChanged: if (!root.previewExpanded) root.expandedSource = null
   property string expandedKind: ""
   property string expandedText: ""
   property string expandedImage: ""
@@ -522,11 +530,11 @@ Item {
     id: ordinalMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.heading
-    // A full list shows up to 100 ordinals; the Clipboard tab stays within two digits.
-    text: displayModel.count - root.pinnedMatchCount >= 100 ? "000" : "00"
+    text: Math.max(root.listsShownCount, displayModel.count - root.pinnedMatchCount - root.listsShownCount) >= 100 ? "000" : "00"
   }
 
   function open(payloadJson) {
+    root.openGeneration++
     // A pin error already seen is dropped; one that arrived while closed shows now.
     if (root.pinActionErrorShown) root.clearPinActionError()
     else if (root.pinActionError) root.pinActionErrorShown = true
@@ -572,7 +580,9 @@ Item {
     else root.open("{}")
   }
 
-  function applyHistoryResult(result) {
+  // With a source, the selected entry is followed to its position in the new history
+  // (positional fallback when it is gone); without one, the index is kept.
+  function applyHistoryResult(result, source) {
     root.historyStatus = result.status
     root.historyContainsOversized = !!result.containsOversized
     root.history = result.entries
@@ -587,7 +597,19 @@ Item {
       // A pending pin error outlives history reloads until the user has seen it.
       root.historyError = ""
     }
-    if (root.opened) root.rebuildDisplay()
+    if (!root.opened) return
+    if (source) root.rebuildAfterHistoryWrite(source, root.historyIndexForSource(source))
+    else root.rebuildDisplay()
+  }
+
+  // Where the entry behind a history-row source now sits in history, or -1.
+  function historyIndexForSource(source) {
+    if (!source || source.historyIndex === undefined || !source.keys || source.keys.length === 0) return -1
+    var rows = root.preparedHistory
+    for (var i = 0; i < rows.length; i++) {
+      if (ClipboardHistory.keysIntersect(rows[i].matchKeys, source.keys)) return rows[i].index
+    }
+    return -1
   }
 
   function resetHistoryWrite() {
@@ -625,7 +647,8 @@ Item {
     root.pendingEditedSave = false
     root.pendingEditedAction = false
     root.pendingEditedCopyOnly = false
-    root.applyHistoryResult(result)
+    // The insertion moved the selected entry; follow it back into the history on disk.
+    root.applyHistoryResult(result, root.selectedSource())
     if (shouldReport && root.editorOpen)
       root.editorError = "Could not confirm the edited clipboard text on disk"
     else
@@ -645,7 +668,9 @@ Item {
     if (root.historyStatus === "oversized") return "Clipboard history is too large"
     if (root.historyStatus === "unreadable") return "Clipboard history is unavailable"
     if (root.historyStatus === "invalid") return "Clipboard history is invalid"
-    if (root.history.length === 0 && root.pins.length === 0) return "Clipboard is empty"
+    if (root.history.length === 0 && root.pins.length === 0
+        && !(root.clipboardSearchActive && ClipboardHistory.listedItemCount(root.store) > 0))
+      return "Clipboard is empty"
     if (!root.filterText) return "No entries for this filter"
     return "No matches for “" + root.filterText + "”"
   }
@@ -806,6 +831,10 @@ Item {
       root.requestRemoveFromList(row)
       return
     }
+    if (row.section === "lists") {
+      root.showFooterNotice("Saved in " + row.listLabel + "; Ctrl+L changes its lists")
+      return
+    }
     if (row.stored) {
       root.requestDeletePinned(row)
       return
@@ -843,15 +872,62 @@ Item {
       + " · " + row.lineCount + (row.lineCount === 1 ? " line" : " lines")
   }
 
-  function rebuildDisplay() {
+  function clipboardSections() {
+    return ClipboardHistory.displaySections(root.preparedPins, root.preparedHistory, root.filterText,
+      root.displayLimit, root.typeFilter, root.pinnedKeys, root.preparedListed)
+  }
+
+  function sectionPosition(index, section) {
+    if (section === "lists") return index - root.pinnedMatchCount + 1
+    if (section === "recent") return index - root.pinnedMatchCount - root.listsShownCount + 1
+    return index + 1
+  }
+
+  function sectionCount(section) {
+    if (section === "pinned") return root.pinnedMatchCount
+    if (section === "lists") return root.listsMatchCount
+    return root.recentMatchCount
+  }
+
+  function selectedSource() {
+    var row = root.selectedRow()
+    if (!row) return null
+    if (row.stored)
+      return { itemId: row.itemId, keys: ClipboardHistory.pinMatchKeys(root.storedItem(row.itemId)) }
+    var entry = ClipboardHistory.normalizeEntry(root.history[row.historyIndex])
+    return { historyIndex: row.historyIndex, keys: ClipboardHistory.entryMatchKeys(entry) }
+  }
+
+  function sameSource(row, source) {
+    return row.stored ? row.itemId === source.itemId : row.index === source.historyIndex
+  }
+
+  function rebuildAfterHistoryWrite(source, retainedIndex) {
+    if (source && source.historyIndex !== undefined) {
+      if (retainedIndex >= 0) {
+        if (root.expandedSource && root.expandedSource.historyIndex === source.historyIndex)
+          root.expandedSource.historyIndex = retainedIndex
+        source.historyIndex = retainedIndex
+      } else {
+        source = null
+      }
+    }
+    root.rebuildDisplay(source)
+  }
+
+  function rebuildDisplay(source) {
     // Rebuilding recreates every row; a rename in progress keeps its row until it ends.
     if (root.renaming) {
+      if (source) root.deferredSelectionSource = source
       root.displayRebuildDeferred = true
       return
     }
+    root.deferredSelectionSource = null
     root.displayRebuildDeferred = false
     var rows
     var sectioned = false
+    var listsCount = 0
+    var listsShown = 0
     var pinnedCount = 0
     var recentCount = 0
     var total = 0
@@ -863,10 +939,11 @@ Item {
       recentCount = rows.length
       total = rows.length
     } else {
-      var sections = ClipboardHistory.displaySections(root.preparedPins, root.preparedHistory, root.filterText,
-        root.displayLimit, root.typeFilter, root.pinnedKeys)
-      rows = sections.pinned.concat(sections.recent)
-      sectioned = sections.pinned.length > 0
+      var sections = root.clipboardSections()
+      rows = sections.pinned.concat(sections.lists, sections.recent)
+      listsCount = sections.listsCount
+      listsShown = sections.lists.length
+      sectioned = sections.pinned.length > 0 || listsShown > 0
       pinnedCount = sections.pinned.length
       recentCount = sections.recentCount
       total = sections.total
@@ -874,19 +951,35 @@ Item {
 
     // Empty the model before any count that delegates or captions bind to changes.
     displayModel.clear()
+    root.listsMatchCount = listsCount
+    root.listsShownCount = listsShown
     root.pinnedMatchCount = pinnedCount
     root.recentMatchCount = recentCount
     root.matchCount = total
 
+    var followIndex = -1
+    if (source) {
+      followIndex = rows.findIndex(function(row) { return root.sameSource(row, source) })
+      // A new pin or saved item can hide the selected history entry. In the
+      // opposite direction only an open Save to list picker follows the copy.
+      var fromHistory = source.historyIndex !== undefined
+      if (followIndex < 0 && (fromHistory || source.allowHistoryCopy)) {
+        followIndex = rows.findIndex(function(row) {
+          return row.stored === fromHistory && ClipboardHistory.keysIntersect(row.matchKeys, source.keys)
+        })
+      }
+    }
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i]
+      var section = sectioned ? (row.pinned ? "pinned" : (row.stored ? "lists" : "recent")) : ""
       var color = row.colorDetails
       displayModel.append({
         entryType: row.entryType,
         fullText: row.fullText,
         previewText: row.previewText,
         title: row.name || row.previewText,
-        subtitle: root.rowSubtitle(row),
+        subtitle: root.rowSubtitle(row) + (section === "lists" ? " · " + row.listLabel : ""),
+        listLabel: row.listLabel || "",
         previewImage: row.previewImage ? Util.fileUrl(row.previewImage) : "",
         swatchColor: color ? Qt.rgba(color.red, color.green, color.blue, color.alpha) : Qt.rgba(0, 0, 0, 0),
         colorHex: color ? color.hex : "",
@@ -900,14 +993,24 @@ Item {
         stored: row.stored,
         itemId: row.itemId,
         pinned: row.pinned,
-        section: sectioned ? (row.pinned ? "pinned" : "recent") : ""
+        section: section
       })
     }
 
-    if (displayModel.count === 0) root.selectedIndex = 0
+    if (followIndex >= 0) root.selectedIndex = followIndex
+    else if (displayModel.count === 0) root.selectedIndex = 0
     else if (root.selectedIndex >= displayModel.count) root.selectedIndex = displayModel.count - 1
     else if (root.selectedIndex < 0) root.selectedIndex = 0
 
+    if (root.previewExpanded) {
+      var selected = rows[root.selectedIndex]
+      var expanded = root.expandedSource
+      // History reloads can also replace the payload at the very same index.
+      if (!selected || !ClipboardHistory.keysIntersect(selected.matchKeys, expanded.keys))
+        root.closeExpandedPreview()
+      else if (!root.sameSource(selected, expanded) || selected.matchKeys[0] !== expanded.keys[0])
+        root.openExpandedPreview()
+    }
     Qt.callLater(function() {
       if (displayModel.count > 0) resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
     })
@@ -1222,7 +1325,7 @@ Item {
           shortcut: "Ctrl+L"
         }
         catalog = []
-        if (activeList) {
+        if (activeList || row.section === "lists") {
           if (row.pinned)
             catalog.push({ id: "unpin", label: "Unpin", aliases: ["remove pin unstick"], shortcut: "Ctrl+P" })
           else if (row.entryType !== "oversized")
@@ -1258,11 +1361,18 @@ Item {
         }
         catalog.push({ id: "paste", label: "Paste", aliases: ["insert"], shortcut: "Enter" })
         catalog.push({ id: "copy", label: "Copy", aliases: ["copy only"], shortcut: "Shift+Enter" })
+        if (row.entryType !== "oversized") {
+          catalog.push({ id: "toggle-preview", label: root.previewExpanded ? "Close expanded preview" : "Expand preview",
+            aliases: ["open full view larger detail"], shortcut: "Ctrl+Space" })
+        }
         var textEntry = row.entryType !== "image" && row.entryType !== "oversized" && row.entryType !== "file"
         if (textEntry) {
           if (row.entryType !== "color")
             catalog.push({ id: "edit", label: "Edit text", aliases: ["modify"], shortcut: "Ctrl+E" })
           catalog = catalog.concat(root.textActions)
+        } else if (row.entryType === "file") {
+          // Copied file URIs can be edited as text, but are not prose to transform.
+          catalog.push({ id: "edit", label: "Edit text", aliases: ["modify path URI"], shortcut: "Ctrl+E" })
         }
         if (activeList) {
           catalog.push({ id: "rename-list", label: "Rename list…", aliases: ["name title list"], listCommand: true })
@@ -1270,7 +1380,7 @@ Item {
           catalog.push({ id: "delete-list", label: "Delete list…", aliases: ["remove list"], destructive: true, listCommand: true })
         } else {
           catalog.push({ id: "new-list", label: "New list…", aliases: ["create add list"], listCommand: true })
-          catalog.push(row.pinned
+          if (row.section !== "lists") catalog.push(row.pinned
             ? { id: "remove", label: "Delete pinned entry", aliases: ["remove unpin"], shortcut: "Delete", destructive: true }
             : { id: "remove", label: "Remove entry", aliases: ["delete"], shortcut: "Delete", destructive: true })
         }
@@ -1375,6 +1485,9 @@ Item {
       root.applySelected(row)
     } else if (action === "copy") {
       root.copySelected(row)
+    } else if (action === "toggle-preview") {
+      if (root.previewExpanded) root.closeExpandedPreview()
+      else root.openExpandedPreview()
     } else if (action === "open-link") {
       root.openSelected(row)
     } else if (action === "edit" || action === "edit-color") {
@@ -1455,9 +1568,9 @@ Item {
     root.clearPinActionError()
     root.listPickerGeneration++
     root.listPickerMode = "save"
-    root.listPickerSubtitle = row.title
     root.listPickerListId = ""
     if (row.stored) {
+      root.listPickerSubtitle = row.title
       root.listPickerStored = true
       root.listPickerItemId = row.itemId
       root.listPickerHistory = null
@@ -1465,12 +1578,7 @@ Item {
       root.listPickerEntry = null
       root.listPickerImageSuffix = ""
     } else {
-      root.listPickerStored = false
-      root.listPickerItemId = ""
-      root.listPickerHistory = root.history
-      root.listPickerHistoryIndex = row.historyIndex
-      root.listPickerEntry = root.history[row.historyIndex]
-      root.listPickerImageSuffix = row.entryType === "image" ? root.imageSuffix(row) : ""
+      root.bindListPickerToHistory(row, row.historyIndex)
     }
     root.listPickerQuery = ""
     listPickerSearch.text = ""
@@ -1482,6 +1590,16 @@ Item {
       listPickerSearch.forceActiveFocus()
       root.positionListPickerAtSelected()
     })
+  }
+
+  function bindListPickerToHistory(row, historyIndex) {
+    root.listPickerSubtitle = row.previewText
+    root.listPickerHistory = root.history
+    root.listPickerHistoryIndex = historyIndex
+    root.listPickerEntry = root.history[historyIndex]
+    root.listPickerImageSuffix = row.entryType === "image" ? root.imageSuffix(row) : ""
+    root.listPickerItemId = ""
+    root.listPickerStored = false
   }
 
   function openListPickerCreate() {
@@ -1841,11 +1959,6 @@ Item {
       root.writePins(removed.store, function() {
         root.showFooterNotice("Removed from " + listTitle)
         if (displayModel.count === 0) root.cursorActive = false
-        if (root.previewExpanded && root.activeList && root.activeList.id === listId
-            && root.activeList.items.indexOf(currentItemId) < 0) {
-          root.previewExpanded = false
-          if (!root.listPickerOpen) root.restoreFocus()
-        }
         if (stayOpen && root.listPickerOpen && root.listPickerGeneration === generation)
           root.afterShiftEnterWrite(listId, submittedQuery, submittedIndex)
       }, null, {
@@ -2229,6 +2342,7 @@ Item {
       return
     }
 
+    root.expandedSource = root.selectedSource()
     root.expandedKind = row.colorHex ? "color" : (row.previewImage ? "image" : "text")
     root.expandedImage = row.previewImage || ""
     root.expandedColor = row.colorHex ? {
@@ -2253,12 +2367,18 @@ Item {
 
     root.previewExpanded = true
     expandedTextScroll.contentY = 0
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(root.focusAfterPreviewChange)
   }
 
   function closeExpandedPreview() {
     root.previewExpanded = false
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(root.focusAfterPreviewChange)
+  }
+
+  function focusAfterPreviewChange() {
+    if (root.opened && !root.listPickerOpen && !root.actionsOpen && !root.clearConfirmOpen
+        && !root.editorOpen && !root.externalBusy && !root.renaming)
+      keyCatcher.forceActiveFocus()
   }
 
   function startEditor() {
@@ -2364,10 +2484,12 @@ Item {
       return
     }
 
+    var source = root.selectedSource()
     var added = ClipboardHistory.addEntry(
       root.history,
       { type: "text", text: text },
-      root.historyLimit
+      root.historyLimit,
+      source ? source.historyIndex : undefined
     )
     if (added.status !== "ok") {
       root.reportTextError(added.containsOversized
@@ -2391,6 +2513,8 @@ Item {
     root.pendingEditedCopyOnly = copyOnly
     root.pendingEditedAction = true
     root.pendingEditedSave = true
+    // Escape can return to the list while confirmation of the insertion is pending.
+    root.rebuildAfterHistoryWrite(source, added.retainedIndex)
   }
 
   function completeEditedHistoryAction() {
@@ -2468,27 +2592,32 @@ Item {
 
   // Rebuild only after the assignment has completed, so every binding derived from
   // the store (pins, prepared rows, hidden keys) is current.
-  function setStore(next, keepListPickerGeneration) {
+  function setStore(next, keepListPickerGeneration, followSelection) {
+    var previousStore = root.store
     var listVanished = root.activeListId !== "" && !ClipboardHistory.findList(next, root.activeListId)
+    var source = followSelection && root.opened && !listVanished ? root.selectedSource() : null
+    if (source && root.listPickerOpen && root.listPickerMode === "save"
+        && keepListPickerGeneration === root.listPickerGeneration)
+      source.allowHistoryCopy = true
     if (listVanished) {
       root.activeListId = ""
       root.selectedIndex = 0
       root.cursorActive = true
-      root.previewExpanded = false
+      if (root.previewExpanded) root.closeExpandedPreview()
     }
     root.store = next
     root.invalidateEntryActions(keepListPickerGeneration)
-    if (root.listPickerOpen) {
-      if (root.listPickerMode === "rename" && !ClipboardHistory.findList(next, root.listPickerListId))
-        root.closeListPicker()
-      else if (root.listPickerMode === "save" && root.listPickerStored
-          && !ClipboardHistory.findSavedItemById(next, root.listPickerItemId))
-        root.closeListPicker()
-    }
     // A rename ends once its row leaves the current view, even if the item is kept elsewhere.
     if (root.renaming) {
       var view = root.activeList ? root.activeList.items : next.pinned
-      if (listVanished || view.indexOf(root.renameItemId) < 0) {
+      var visibleItem = view.indexOf(root.renameItemId) >= 0
+      if (root.clipboardSearchActive) {
+        var sections = root.clipboardSections()
+        visibleItem = sections.pinned.concat(sections.lists).some(function(row) {
+          return row.itemId === root.renameItemId
+        })
+      }
+      if (listVanished || !visibleItem) {
         root.displayRebuildDeferred = false
         root.cancelRename(true)
       }
@@ -2501,7 +2630,26 @@ Item {
     } else if (root.clearConfirmOpen && root.confirmKind === "unpin" && next.pinned.indexOf(root.confirmItemId) < 0) {
       root.cancelClearHistory()
     }
-    if (root.opened) root.rebuildDisplay()
+    if (root.opened) root.rebuildDisplay(source)
+    if (root.listPickerOpen) {
+      if (root.listPickerMode === "rename" && !ClipboardHistory.findList(next, root.listPickerListId))
+        root.closeListPicker()
+      else if (root.listPickerMode === "save" && root.listPickerStored
+          && !ClipboardHistory.findSavedItemById(next, root.listPickerItemId)) {
+        var historyRow
+        if (!root.activeListId && !listVanished && keepListPickerGeneration === root.listPickerGeneration) {
+          var previousItem = ClipboardHistory.findSavedItemById(previousStore, root.listPickerItemId)
+          var keys = ClipboardHistory.pinMatchKeys(previousItem)
+          var copies = root.preparedHistory.filter(function(row) { return ClipboardHistory.keysIntersect(row.matchKeys, keys) })
+          var selected = root.selectedRow()
+          // A query can match only one of several equivalent history copies.
+          historyRow = selected && copies.find(function(row) { return row.index === selected.historyIndex })
+          if (!historyRow) historyRow = copies[0]
+        }
+        if (historyRow) root.bindListPickerToHistory(historyRow, historyRow.index)
+        else root.closeListPicker()
+      }
+    }
   }
 
   // A corrupt, oversized, or unreadable pins file is never overwritten: every pin
@@ -2554,6 +2702,8 @@ Item {
       return
     }
     var opts = options || {}
+    // A write that follows an image copy belongs to the opening that started the copy.
+    var generation = root.publishedImageGeneration >= 0 ? root.publishedImageGeneration : root.openGeneration
     var serialized = ClipboardHistory.serializeStore(nextStore)
     if (serialized.status !== "ok") {
       root.reportPinError(opts.listOperation
@@ -2581,7 +2731,7 @@ Item {
       }
       root.clearPinActionError()
       var previousStore = root.store
-      root.setStore(serialized.store, opts.keepListPickerGeneration)
+      root.setStore(serialized.store, opts.keepListPickerGeneration, generation === root.openGeneration)
       if (onSuccess) onSuccess()
       var released = ClipboardHistory.releasedImagePaths(previousStore, serialized.store)
       for (var i = 0; i < released.length; i++) root.releasePinnedImage(released[i])
@@ -2684,6 +2834,7 @@ Item {
       return false
     }
     root.pinsBusy = true
+    var generation = root.openGeneration
     root.runWorkerJob("pin-image", [imageSource, suffix], "", function(exitCode, output, errors) {
       root.pinsBusy = false
       var copy = output.split("\n")[0]
@@ -2691,8 +2842,14 @@ Item {
         root.reportPinError(root.jobError(copyErrorPrefix, exitCode, errors))
         return
       }
-      // The copy is published before the pins file refers to it.
-      onPublished({ type: "image", path: copy, mime: entry.mime, capturedAt: entry.capturedAt }, imageSource, copy)
+      // The copy is published before the pins file refers to it. The callback's
+      // write starts synchronously, so it sees the opening that began the copy.
+      root.publishedImageGeneration = generation
+      try {
+        onPublished({ type: "image", path: copy, mime: entry.mime, capturedAt: entry.capturedAt }, imageSource, copy)
+      } finally {
+        root.publishedImageGeneration = -1
+      }
     }, root.pinImageTimeout)
     return true
   }
@@ -2700,9 +2857,10 @@ Item {
   function writePinnedStore(nextStore, copy, rename) {
     var itemId = nextStore.pinned.length > 0 ? nextStore.pinned[0] : ""
     root.writePins(nextStore, function() {
-      var found = root.selectStoredItem(itemId)
+      var row = root.selectedRow()
       // Rename only the visible new pin, and only when nothing else has taken over.
-      if (rename && found && root.opened && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
+      if (rename && row && row.stored && row.itemId === itemId && root.opened
+          && !root.clearConfirmOpen && !root.editorOpen && !root.actionsOpen
           && !root.listPickerOpen && !root.externalBusy && !root.previewExpanded)
         root.startRename()
     }, copy ? function() {
@@ -2771,20 +2929,6 @@ Item {
     root.writePinnedStore(added.store, copy, rename)
   }
 
-  function selectStoredItem(itemId) {
-    if (!itemId) return false
-    for (var i = 0; i < displayModel.count; i++) {
-      var row = displayModel.get(i)
-      if (row.stored && row.itemId === itemId) {
-        root.cursorActive = true
-        root.selectedIndex = i
-        resultList.positionViewAtIndex(i, ListView.Contain)
-        return true
-      }
-    }
-    return false
-  }
-
   function unpinStoredItem(itemId, removeHistory) {
     if (root.pinsActionBlocked()) return
     var item = root.storedItem(itemId)
@@ -2806,14 +2950,17 @@ Item {
         || root.historyReadPending || root.historyReadInFlight) return
     var next = ClipboardHistory.removePinnedFromHistory(root.history, pin)
     if (next.length === root.history.length) return
+    var source = root.selectedSource()
     var previousHistory = root.history
+    var retainedIndex = source && source.historyIndex !== undefined
+      ? next.indexOf(previousHistory[source.historyIndex]) : -1
     root.history = next
     if (!root.saveHistory()) {
       root.history = previousHistory
       return
     }
     root.disarmPointer()
-    root.rebuildDisplay()
+    root.rebuildAfterHistoryWrite(source, retainedIndex)
   }
 
   function requestDeletePinned(row) {
@@ -2918,7 +3065,7 @@ Item {
     root.renameInitial = ""
     root.renameDefault = ""
     root.renameSelectAll = false
-    if (root.displayRebuildDeferred && root.opened) root.rebuildDisplay()
+    if (root.displayRebuildDeferred && root.opened) root.rebuildDisplay(root.deferredSelectionSource)
     if (refocus !== false && root.opened && !root.actionsOpen && !root.listPickerOpen && !root.externalBusy)
       keyCatcher.forceActiveFocus()
   }
@@ -3345,7 +3492,7 @@ Item {
                 )
               : root.confirmKind === "unpin"
                 ? "Delete this pinned entry? It is unpinned and removed from clipboard history."
-                : ClipboardHistory.clearHistoryMessage(root.pins.length)
+                : ClipboardHistory.clearHistoryMessage(root.pins.length, ClipboardHistory.listedItemCount(root.store))
           confirmText: root.confirmKind === "list-remove" ? "Remove" : "Delete"
           background: root.background
           foreground: root.foreground
@@ -3579,9 +3726,8 @@ Item {
                 onHeightChanged: root.scheduleFaviconScan()
                 onCountChanged: root.scheduleFaviconScan()
 
-                // Captions appear only when a pin matches; without pins every row's section is
-                // empty and its caption has no height. The section property itself never
-                // changes: switching it on a populated ListView crashes Qt 6.12.
+                // Empty row sections hide captions. Keep the section property fixed:
+                // switching it on a populated ListView crashes Qt 6.12.
                 section.property: "section"
                 section.criteria: ViewSection.FullString
                 section.delegate: Text {
@@ -3591,7 +3737,7 @@ Item {
                   visible: section !== ""
                   leftPadding: Style.space(4)
                   text: section === "" ? ""
-                    : ClipboardHistory.sectionCaption(section, section === "pinned" ? root.pinnedMatchCount : root.recentMatchCount)
+                    : ClipboardHistory.sectionCaption(section, root.sectionCount(section))
                   textFormat: Text.PlainText
                   color: root.foreground
                   opacity: 0.5
@@ -3616,6 +3762,7 @@ Item {
                   required property string faviconHost
                   required property bool stored
                   required property string itemId
+                  required property string section
                   required property bool pinned
 
                   readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
@@ -3841,14 +3988,14 @@ Item {
                       }
                     }
 
-                    // Pinned rows show a filled pin; history ordinals restart at 01 under RECENT.
+                    // Each numbered section starts at 01.
                     Item {
                       id: trailing
                       anchors.verticalCenter: parent.verticalCenter
                       width: Math.ceil(ordinalMetrics.advanceWidth)
                       height: parent.height
 
-                      readonly property int ordinal: row.index - root.pinnedMatchCount + 1
+                      readonly property int ordinal: root.sectionPosition(row.index, row.section)
 
                       Text {
                         anchors.fill: parent
@@ -3948,13 +4095,9 @@ Item {
                 anchors.rightMargin: membershipChips.visible ? Style.space(8) : previewPane.padding
                 anchors.top: parent.top
                 anchors.topMargin: previewPane.padding
-                text: !previewPane.activeRow ? ""
-                  : root.activeList
-                    ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.matchCount, false)
-                    : previewPane.activeRow.pinned
-                      ? ClipboardHistory.previewCaption(previewPane.activeRow.entryType, root.selectedIndex + 1, root.pinnedMatchCount, true)
-                      : ClipboardHistory.previewCaption(previewPane.activeRow.entryType,
-                        root.selectedIndex - root.pinnedMatchCount + 1, root.recentMatchCount, false)
+                text: !previewPane.activeRow ? "" : ClipboardHistory.previewCaption(previewPane.activeRow.entryType,
+                  root.sectionPosition(root.selectedIndex, previewPane.activeRow.section),
+                  root.sectionCount(previewPane.activeRow.section), previewPane.activeRow.section)
                 textFormat: Text.PlainText
                 color: root.foreground
                 opacity: 0.5
@@ -4252,10 +4395,21 @@ Item {
         }
 
         Text {
+          id: footerText
           width: Math.max(0, parent.width - actionsButton.width - root.contentSpacing)
           height: root.footerHeight
-          text: root.historyError || root.pinsError || root.footerNotice
-            || "Ctrl+J/K move  ·  Ctrl+Space expand  ·  Ctrl+E edit  ·  Ctrl+1–5 filter  ·  Ctrl+P pin  ·  Enter paste  ·  Shift+Enter copy"
+          text: root.historyError || root.pinsError || root.footerNotice || fittingHints.text
+          readonly property TextMetrics fittingHints: fullHints.advanceWidth <= width ? fullHints
+            : shortHints.advanceWidth <= width ? shortHints
+            : compactHints.advanceWidth <= width ? compactHints
+            : narrowHints.advanceWidth <= width ? narrowHints
+            : minimalHints.advanceWidth <= width ? minimalHints : essentialHints
+          TextMetrics { id: fullHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 0) }
+          TextMetrics { id: shortHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 1) }
+          TextMetrics { id: compactHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 2) }
+          TextMetrics { id: narrowHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 3) }
+          TextMetrics { id: minimalHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 4) }
+          TextMetrics { id: essentialHints; font: footerText.font; text: ClipboardHistory.footerHints(root.hasLists, 5) }
           textFormat: Text.PlainText
           color: root.foreground
           opacity: root.historyError || root.pinsError ? 0.9 : (root.footerNotice ? 0.75 : 0.5)

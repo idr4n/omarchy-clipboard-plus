@@ -259,7 +259,7 @@ case $1 in
       (( ${#url} <= 8192 )) || fail 'The link is too long to open.'
       command -v omarchy-launch-browser > /dev/null 2>&1 || fail 'omarchy-launch-browser is unavailable.' 127
       # Without an open browser window to take the link, the launcher starts one
-      # through a detached `systemd-run ... uwsm-app` that cannot report its absence.
+      # detached through uwsm-app, so it cannot report a missing uwsm-app.
       command -v uwsm-app > /dev/null 2>&1 || fail 'uwsm-app is unavailable.' 127
       setsid -w omarchy-launch-browser "$url" < /dev/null > /dev/null 2>&1 || fail 'The browser launcher failed.'
       exit 0

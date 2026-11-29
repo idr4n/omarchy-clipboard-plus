@@ -23,6 +23,7 @@ helpers, so it does not start another `wl-paste` watcher or Quickshell process.
 - Copy colors as HEX, RGB(A), or HSL(A), or pick a screen color into a draft
 - Save an image copy or annotate it in Omasnap without touching the original
 - Pin up to 50 entries, with optional names, so they survive history limits and clearing
+- Keep named lists like pinboards, with up to 100 items in each of 20 lists, across history limits and clearing
 - Paste, copy, open, remove, or clear history entries from the keyboard
 - Follow the active Omarchy theme through the shell's shared UI components
 
@@ -93,20 +94,24 @@ fixed rules:
   URLs with user information, single-label hosts, and special-use names
   (`localhost`, `.local`, `.lan`, `.home`, `.internal`, `.corp`, `.home.arpa`,
   `.onion`, `.test`, `.example`, `.invalid`, and similar) are never contacted.
-- Only the host is used. The request is always
-  `GET https://<host>/favicon.ico` on port 443, even for an `http://` link; the
-  copied path, query, and fragment are never sent. Requests carry no cookies,
-  credentials, or referer, use a generic user agent, ignore proxy settings, and
-  verify TLS against the system CAs.
+- The first request is `GET https://<copied-host>/favicon.ico` on port 443,
+  even for an `http://` link. The copied path, query, and fragment are never
+  sent. Requests carry no cookies, credentials, or referer, use a generic user
+  agent, ignore proxy settings, and verify TLS against the system CAs.
 - **Displaying a link row tells that host, through DNS, TLS, and the request,
   that its name was copied.** Only rows actually scrolled into view are
   requested, one at a time.
 - Hosts that resolve to any private, loopback, link-local, CGNAT, NAT64, 6to4,
   Teredo, or otherwise non-global address are refused. At most two HTTPS
-  redirects to port 443 are followed, each checked again in full. Each fetch
-  ends after 3 seconds, and responses over 256 KiB are refused.
-- Only PNG files are kept: a valid PNG of at most 512×512 pixels as-is, or the
-  best frame of an ICO file converted to PNG. Other formats count as no favicon.
+  redirects on port 443 may lead to another public host. Each redirect is
+  checked again in full. Each fetch ends after 3 seconds, and responses over
+  256 KiB are refused.
+- A PNG is kept as received after checking its signature, 13-byte IHDR header,
+  header checksum, and dimensions (1–512 pixels per side). For ICO files, the
+  helper checks the frame directory and prefers the largest embedded PNG by area
+  that passes those checks. Otherwise it decodes a supported bitmap frame to
+  PNG, preferring larger frames and then higher bit depth. Other formats count
+  as no favicon.
 
 A favicon that is a single dark or light shape on transparency, such as GitHub's
 black octocat, gets a contrasting disc behind it when the theme would otherwise
@@ -115,8 +120,10 @@ hide it. Colorful icons and icons with their own background stay as they are.
 Favicons are cached privately (directory 700, files 600) in
 `$XDG_CACHE_HOME/clipboard-plus/favicons/` (`~/.cache/clipboard-plus/favicons/`
 by default) for 30 days; a missing favicon is remembered for a day and a network
-failure for 10 minutes. The cache keeps at most 500 hosts and 10 MiB, and
-deleting the folder is always safe.
+failure for 10 minutes. Cache records keep host names, including failed lookups,
+until evicted or the cache folder is deleted, even after clearing clipboard
+history. The cache holds at most 500 hosts and 10 MiB, and deleting the folder
+is always safe.
 
 ## Color formats
 
@@ -187,19 +194,17 @@ plugin IDs remain separate; this only shares the compositor rule.
 ## Pins
 
 Press `Ctrl+P`, or click the pin that appears at the end of a row on hover, to pin
-the selected entry. Pins stay above the history in every filter and search, under
-`PINNED · n`, followed by `RECENT · n`; with no matching pins the list looks as
-usual. A pinned entry's history copy is hidden from Recent, and Recent numbering
-restarts at `01`. Pins are newest first, and at most 50 are kept; a 51st pin is
-refused rather than replacing an older one.
+the selected entry. Matching pins stay first on the Clipboard tab under
+`PINNED · n`. Their history copies are hidden, and Recent numbering starts at
+`01`. Pins are newest first. At 50 pins, unpin an entry to make room.
 
-Pins live in Clipboard Plus's own `~/.local/state/omarchy/clipboard-plus-pins.json`
-(mode 600), never in the stock history, so they survive the stock 500-entry limit and
-*Clear history*, which keeps them and says so. A pinned image gets a private copy,
-named by the SHA-256 of its bytes, in `~/.local/state/omarchy/clipboard-plus-pins/`
-(mode 700), so stock image cleanup cannot break it; unpinning removes the copy when
-no other pin uses it. A copied `file://` image stays a plain text entry. Oversized
-text placeholders cannot be pinned because their contents are not retained.
+Pins and lists share Clipboard Plus's own `~/.local/state/omarchy/clipboard-plus-pins.json`
+(mode 600), so both survive the stock 500-entry limit and *Clear history*.
+A saved image gets a private copy named by the SHA-256 of its bytes in
+`~/.local/state/omarchy/clipboard-plus-pins/` (mode 700). The copy is released
+when the last saved item using it is removed. A copied `file://` image stays a plain text
+entry. Oversized text placeholders cannot be pinned because their contents are
+not retained.
 
 Paste, copy, open, edit, and the Actions menu use the pin's stored payload, even
 after the entry has left history. Pinned text reaches the clipboard through `wl-copy`
@@ -217,10 +222,65 @@ pins an entry and opens the field at once. `Ctrl+P` on a pinned row unpins it;
 `Delete` asks first, then unpins and also removes the entry's history copy when
 history can be written.
 
-If the pins file is invalid (including empty), too large, or unreadable, the footer
-says so and pinning stays disabled until it is fixed; the file is never overwritten,
-and history keeps working. A missing pins file simply means no pins. `Ctrl+R`
-re-reads pins as well as history.
+## Lists
+
+Save entries together in named lists. Once a list exists, the caption above the
+results shows the Clipboard tab, the lists in creation order, and a `+` tab for
+creating a list. Click a tab or cycle with `Tab` / `Shift+Tab`. Opening the
+overlay always starts on Clipboard. Switching tabs keeps the query and type filter.
+
+![The Work list tab with a saved image, link, color, and text, and the selected image's Work and Design list chips](preview-lists.png)
+
+Press `Ctrl+L` on an entry or in its expanded preview to open *Save to list*.
+Type to fuzzy-match a list. A check marks each current membership. `Enter`
+toggles the selected list and closes the picker. `Shift+Enter` toggles and keeps
+it open. Removing the last list of an unpinned item means it is no longer saved:
+on the Clipboard tab the picker stays open on the entry's history copy if there
+is one, and otherwise it closes. To move an item between lists, add the new list
+before removing the old one. To create a list and save the entry in one step,
+type a new name and
+choose *Create “name” and add*. Saving an image uses the same private copy as
+pinning. Oversized text placeholders cannot be saved. The preview's membership
+chips show which lists contain the entry. Click a chip or its `+` to open the picker.
+
+Inside a list, search and type filters apply to its items, newest added first.
+Paste, copy, open, preview, and edit use the saved payload even after it leaves
+history. Editing opens a new draft. `Ctrl+P` toggles the pin while keeping list
+membership. `F2` renames the item everywhere. `Delete` asks before removing it
+from this list only. `Shift+Delete` does nothing inside a list. An empty list shows
+how to add entries. When a query or filter has no matches, the empty view names the list.
+
+In Actions, choose *New list…* on Clipboard, or *Rename list…* / *Delete list…*
+inside a list. Deleting a list asks for confirmation and keeps items that are
+pinned or in other lists. List names are single-line, 1–40 characters after
+trimming, unique ignoring case. The name `Clipboard` is reserved.
+
+| Limit | Maximum |
+| --- | ---: |
+| Lists | 20 |
+| Items per list | 100 |
+| Pins | 50 |
+| Unique saved items across pins and lists | 300 |
+| List name | 40 characters |
+| Item name | 120 characters |
+
+On the Clipboard tab, typing a query shows matching saved items under `PINNED`
+and then `LISTS`, followed by `RECENT`. An item in several lists appears once.
+Its subtitle ends with the first list name and the number of additional lists,
+such as `Work +1`. Recent hides the history copies of the saved items shown
+above it. Clearing the query returns to pins and recent history.
+
+The shared `clipboard-plus-pins.json` file now uses `version: 2`. A `version: 1`
+file is converted in memory on read and rewritten only on the next change to
+pins or lists. **Downgrading:** Clipboard Plus 1.1.0 reports a version 2 file
+as invalid and disables pinning, and 1.0.0 has no pins and ignores the file.
+Neither changes it, so upgrading again restores the pins and lists.
+
+A missing file means no pins or lists. If the file is invalid, empty, oversized,
+or unreadable, the footer reports the error and changes to pins and lists are
+disabled until the file is fixed. The file is preserved and history still works.
+`Ctrl+R` reloads all three. *Clear history* keeps every pin and list. Its
+confirmation counts pinned entries and unique list items, counting each item once.
 
 ## Actions menu
 
@@ -233,8 +293,11 @@ terms must all match the same action. This search never changes the history quer
 
 The menu shows only applicable actions:
 
-- **Pins:** *Pin* and *Pin with name…*, or *Unpin* and *Rename pin…* (`F2`), always
-  first.
+- **Pins and names:** *Pin* / *Unpin* comes first. History rows offer *Pin with
+  name…*. Saved rows offer *Rename…* or *Rename pin…* (`F2`).
+- **Lists:** *Save to list…* (`Ctrl+L`) changes an entry's memberships. Clipboard
+  offers *New list…*. Inside a list, use *Rename list…*, *Remove from* the list
+  (for example *Remove from Work*), or *Delete list…*.
 - **Text:** trim lines or trailing whitespace, remove leading tabs, dedent, join
   lines, remove empty or duplicate lines, sort ascending or descending, and change
   case. Sorting is stable, case-insensitive, and lexicographic, not numeric.
@@ -243,9 +306,11 @@ The menu shows only applicable actions:
 - **Links:** open in the browser or copy the domain.
 - **Images and single copied image files:** copy the image path, open its folder,
   save an image copy, or edit it in Omasnap.
-- **Common:** Paste, Copy, Edit text where supported, and a separated Remove
-  entry action. Oversized text retains only Paste, Copy, and Remove. File-URI lists
-  and image paths are not treated as prose for transformations.
+- **Common:** Paste, Copy, *Expand preview* or *Close expanded preview*
+  (`Ctrl+Space`), Edit text where supported, and a separate Remove action for
+  history entries and pins. Oversized text supports Paste, Copy, and
+  Remove. File-URI lists and image paths are not treated as prose for
+  transformations.
 
 The popup stays inside the existing clipboard card without enlarging it, shows
 up to eight actions at once, and has a persistent scroll indicator only when
@@ -298,12 +363,14 @@ normal cleanup; ordinary closing of the clipboard window remains safe.
 | `Ctrl+.` | Open or close the searchable actions menu |
 | `Ctrl+E` | Edit the selected text entry |
 | `Ctrl+P` | Pin or unpin the selected entry |
-| `F2` | Rename the selected pin |
+| `Ctrl+L` | Open or close the Save to list picker |
+| `Tab` / `Shift+Tab` | Switch to the next / previous tab when lists exist |
+| `F2` | Rename the selected saved item |
 | `Ctrl+1` / `2` / `3` / `4` / `5` | Show all / text / links / images / colors |
 | `Ctrl+T` / `Ctrl+Shift+T` | Cycle filters forward / backward |
-| `Ctrl+R` | Reload history and pins from disk |
-| `Delete` | Remove the selected history entry, or confirm deleting a pin |
-| `Shift+Delete` | Confirm clearing all history (pins are kept) |
+| `Ctrl+R` | Reload history, pins, and lists from disk |
+| `Delete` | Remove a history entry, confirm deleting a pin, or confirm removal from the current list. On a Clipboard `LISTS` result, show its memberships and the `Ctrl+L` shortcut |
+| `Shift+Delete` | On Clipboard, confirm clearing history. Pins and lists are kept |
 | `Escape` | Clear the search, close a detail view, or close the overlay |
 
 In the text editor:
@@ -321,8 +388,8 @@ contain sensitive information.
 The plugin:
 
 - reads and updates `~/.local/state/omarchy/clipboard-history.json`;
-- stores pins in its own `~/.local/state/omarchy/clipboard-plus-pins.json` and
-  pinned-image copies in `~/.local/state/omarchy/clipboard-plus-pins/`, written
+- stores pins and lists in its own `~/.local/state/omarchy/clipboard-plus-pins.json` and
+  saved-image copies in `~/.local/state/omarchy/clipboard-plus-pins/`, written
   atomically with the same entry validation and size limits as history;
 - refuses raw history files over 4 MiB before JSON parsing and retains the
   first 300 disk positions;
@@ -338,7 +405,7 @@ The plugin:
 - invokes Omarchy's packaged `omarchy-clipboard-paste-text`,
   `omarchy-clipboard-paste-file`, and `omarchy-clipboard-open` helpers;
 - stores edited text as a new stock-format history entry and invokes it by
-  history index, and sends pinned text to `wl-copy` on standard input, so
+  history index, and sends saved text to `wl-copy` on standard input, so
   clipboard contents are not exposed through process arguments;
 - makes network requests only to fetch link favicons, under the rules in
   [Link favicons](#link-favicons), and caches them in

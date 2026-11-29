@@ -561,6 +561,23 @@ assert.notEqual(
   history.serializeHistory(externallyShifted.entries, 50, 1).text,
 );
 
+// A tracked surviving entry reports its new index through deduplication and the cap.
+{
+  const abc = ["alpha", "beta", "gamma"];
+  const text = value => ({ type: "text", text: value });
+  // Promoting beta (a duplicate before gamma) keeps gamma at index 2.
+  assert.equal(history.addEntry(abc, text("beta"), 50, 2).retainedIndex, 2);
+  assert.equal(history.addEntry(abc, text("beta"), 50, 0).retainedIndex, 1);
+  // A new entry shifts every survivor down by one.
+  assert.equal(history.addEntry(abc, text("delta"), 50, 1).retainedIndex, 2);
+  // The tracked entry itself removed by deduplication, or dropped by the cap.
+  assert.equal(history.addEntry(abc, text("beta"), 50, 1).retainedIndex, undefined);
+  assert.equal(history.addEntry(abc, text("delta"), 3, 2).retainedIndex, undefined);
+  assert.equal(history.addEntry(abc, text("delta"), 3, 1).retainedIndex, 2);
+  // Nothing tracked, nothing reported.
+  assert.equal(history.addEntry(abc, text("delta"), 50).retainedIndex, undefined);
+}
+
 const invalidAdded = history.addEntry(entries, { type: "text", text: " \n\t" }, 50);
 assert.equal(invalidAdded.status, "invalid");
 assert.deepEqual(invalidAdded.entries, entries);
@@ -1996,6 +2013,121 @@ assert.equal(history.tabCountLabel(undefined, undefined), "0");
   assert.equal(addedSaved.status, "ok");
   assert.equal(addedSaved.store.items.length, pickerStore.items.length);
   assert.deepEqual(history.itemListNames(addedSaved.store, "ia"), ["Work", "Design Tokens", "Shared"]);
+}
+
+// One saved match per item, in tab order, even when several lists share it.
+{
+  const item = (id, text, name) => ({ id, entry: { type: "text", text }, name, savedAt });
+  const searchStore = deepFreeze({
+    items: [
+      item("ipin", "ship pin"),
+      item("inote", "ship note"),
+      item("isite", "https://ship.example.com"),
+      item("inamed", "old payload", "Ship checklist"),
+      { id: "ibad", entry: { type: "unknown" } },
+    ],
+    pinned: ["ipin"],
+    lists: [
+      { id: "lwork", name: "Work", items: ["isite", "ipin", "inote", "ibad", "imissing"] },
+      { id: "lssh", name: "SSH", items: ["inote", "inamed", "isite"] },
+    ],
+  });
+  const listed = history.prepareListedRows(searchStore);
+  assert.deepEqual(listed.map(r => [r.itemId, r.listLabel, r.stored, r.pinned]), [
+    ["isite", "Work +1", true, false], ["inote", "Work +1", true, false], ["inamed", "SSH", true, false],
+  ]);
+  // Counting references never inspects payloads, even for an unrenderable item.
+  assert.equal(history.listedItemCount(searchStore), 4);
+  const validStore = {
+    version: 2, items: searchStore.items.slice(0, 4), pinned: ["ipin"],
+    lists: [{ ...searchStore.lists[0], createdAt, items: ["isite", "ipin", "inote"] },
+      { ...searchStore.lists[1], createdAt }],
+  };
+  assert.equal(history.serializeStore(validStore).status, "ok");
+  assert.equal(history.listedItemCount(validStore), history.prepareListedRows(validStore).length);
+  const guardedItems = validStore.items.map(({ id }) => ({
+    id,
+    get entry() { throw new Error("count inspected entry"); },
+  }));
+  assert.equal(history.listedItemCount({ ...validStore, items: guardedItems }), 3);
+  assert.equal(history.listedItemCount(null), 0);
+  for (const [names, label] of [[[], ""], [["Work"], "Work"], [["Work", "SSH"], "Work +1"],
+    [["Work", "SSH", "Docs"], "Work +2"]]) assert.equal(history.listSubtitleLabel(names), label);
+
+  const pins = history.storePins(searchStore);
+  const keys = Object.freeze(history.pinnedKeySet(pins));
+  const prepared = history.preparePins(pins);
+  const recent = history.prepareRows(["ship note", "ship note", "old payload", "ship recent",
+    "ship pin", "https://ship.example.com"]);
+  const search = (query, limit = 60, filter = "all") =>
+    history.displaySections(prepared, recent, query, limit, filter, keys, listed);
+  for (const query of ["", "  \t "]) {
+    const baseline = history.displaySections(prepared, recent, query, 60, "all", keys);
+    assert.deepEqual(search(query), baseline);
+    assert.deepEqual([baseline.lists, baseline.listsCount, baseline.recent.length, baseline.total], [[], 0, 5, 6]);
+  }
+  const legacy = history.displaySections(prepared, recent, "ship", 60, "all", keys);
+  assert.deepEqual([legacy.lists, legacy.listsCount, legacy.recentCount], [[], 0, 4]);
+  const items = Array.from({length: 61}, (_, i) => item("ib" + i, "batch " + (i + 1)));
+  const batchRows = history.prepareListedRows({items, pinned: [],
+    lists: [{id: "lbatch", name: "Batch", items: items.map(i => i.id)}]});
+  const batch = history.displaySections([], history.prepareRows(["batch 1", "batch 61"]),
+    "batch", 60, "all", undefined, batchRows);
+  assert.deepEqual(batch.recent.map(r => r.previewText), ["batch 61"]);
+  assert.deepEqual([batch.lists.length, batch.listsCount, batch.recentCount, batch.total], [60, 61, 1, 62]);
+  const capped = search(" SHIP ", 1);
+  assert.deepEqual(capped.pinned.map(r => r.itemId), ["ipin"]);
+  assert.deepEqual(capped.lists.map(r => r.itemId), ["isite"]);
+  assert.deepEqual(capped.recent.map(r => r.previewText), ["ship note"]);
+  assert.deepEqual([capped.listsCount, capped.recentCount, capped.total], [3, 3, 7]);
+  const textOnly = search("ship", 60, "text");
+  assert.deepEqual(textOnly.lists.map(r => r.itemId), ["inote", "inamed"]);
+  assert.equal(textOnly.total, 4);
+  const links = search("ship", 0, "links");
+  assert.deepEqual([links.pinned, links.lists, links.listsCount, links.recentCount, links.total], [[], [], 1, 1, 2]);
+}
+// A saved image has a private path. Its stock source path is a second match
+// key, and only a matching list result should hide that history copy.
+{
+  const savedImage = {
+    id: "iimg", entry: { type: "image", path: "/private/copy.png", mime: "image/png" },
+    sourcePath: "/stock/original.png", savedAt,
+  };
+  const listed = history.prepareListedRows({
+    items: [savedImage], pinned: [], lists: [{ id: "lwork", name: "Work", items: ["iimg"] }],
+  });
+  const images = history.prepareRows([
+    { type: "image", path: "/stock/original.png", mime: "image/png", capturedAt: "2026-11-22T10:00:00Z" },
+  ]);
+  const search = query => history.displaySections([], images, query, 60, "images", undefined, listed);
+  const both = search("screenshot");
+  assert.deepEqual([both.listsCount, both.recentCount], [1, 0]);
+  const stockOnly = search("2026-11-22");
+  assert.deepEqual([stockOnly.listsCount, stockOnly.recentCount], [0, 1]);
+}
+assert.equal(history.sectionCaption("lists", 5), "LISTS · 5");
+assert.equal(history.previewCaption("text", 2, 5, "lists"), "TEXT · LISTS 2 OF 5");
+assert.equal(history.previewCaption("text", 1, 3, "pinned"), "TEXT · PINNED 1 OF 3");
+for (const [pins, items, message] of [
+  [0, 0, "Delete entire clipboard history?"],
+  [1, 0, "Delete clipboard history? 1 pinned entry is kept."],
+  [3, 0, "Delete clipboard history? 3 pinned entries are kept."],
+  [0, 1, "Delete clipboard history? 1 list item is kept."],
+  [0, 12, "Delete clipboard history? 12 list items are kept."],
+  [1, 1, "Delete clipboard history? 1 pinned entry and 1 list item are kept."],
+  [3, 12, "Delete clipboard history? 3 pinned entries and 12 list items are kept."],
+]) assert.equal(history.clearHistoryMessage(pins, items), message);
+for (const hasLists of [true, false]) {
+  const hints = ["Ctrl+J/K move", "Ctrl+Space expand", "Ctrl+E edit", "Ctrl+1–5 filter", "Ctrl+P pin", "Ctrl+L list"];
+  if (hasLists) hints.push("Tab lists");
+  hints.push("Enter paste", "Shift+Enter copy");
+  for (const level of [0, 1, 2]) {
+    assert.equal(history.footerHints(hasLists, level), hints.join("  ·  "));
+    if (level < 2) hints.splice(1, 1);
+  }
+  assert.equal(history.footerHints(hasLists, 3), hints.join(" · "));
+  assert.equal(history.footerHints(hasLists, 4), hints.slice(1).join(" · "));
+  assert.equal(history.footerHints(hasLists, 5), hints.slice(2).join(" · "));
 }
 
 console.log("clipboard history model: ok");
