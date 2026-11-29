@@ -747,7 +747,7 @@ Item {
     root.confirmItemId = ""
     root.confirmListId = ""
     root.confirmListName = ""
-    clearConfirm.selectedIndex = 1
+    clearConfirm.selectedIndex = 0
     root.clearConfirmOpen = true
   }
 
@@ -2827,7 +2827,7 @@ Item {
     root.confirmItemId = item.id
     root.confirmListId = ""
     root.confirmListName = ""
-    clearConfirm.selectedIndex = 1
+    clearConfirm.selectedIndex = 0
     root.clearConfirmOpen = true
   }
 
@@ -2843,7 +2843,7 @@ Item {
     root.confirmItemId = row.itemId
     root.confirmListId = list.id
     root.confirmListName = list.name
-    clearConfirm.selectedIndex = 1
+    clearConfirm.selectedIndex = 0
     root.clearConfirmOpen = true
   }
 
@@ -2859,7 +2859,7 @@ Item {
     root.confirmItemId = ""
     root.confirmListId = list.id
     root.confirmListName = list.name
-    clearConfirm.selectedIndex = 1
+    clearConfirm.selectedIndex = 0
     root.clearConfirmOpen = true
   }
 
