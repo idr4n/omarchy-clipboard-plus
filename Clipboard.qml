@@ -3040,7 +3040,7 @@ Item {
     var row = root.selectedRow()
     if (!row) return
     if (!row.stored) {
-      root.reportPinError("Only pinned entries can be renamed; Ctrl+P pins the selected entry")
+      root.reportPinError("Only saved entries can be renamed; Ctrl+P pins it or Ctrl+L saves it to a list")
       return
     }
     if (root.pinsActionBlocked()) return
