@@ -83,11 +83,16 @@ Item {
   onPinsBusyChanged: if (!pinsBusy && pinsReadPending) Qt.callLater(root.resumePinsRead)
   property bool pinsReadTimedOut: false
   property bool pinsReadCompleting: false
-  // Each full read diagnoses the old store afresh, so a later success clears an
-  // earlier "could not be moved" message (recovery reads skip migration and keep it).
+  // A full read refreshes migration, conflict and recovery diagnostics.
   property bool pinsReadFull: false
-  property string migrationError: ""
-  property string pendingMigrationError: ""
+  property string storeReadError: ""
+  // A deferred open has its own conflict allowance and pruning pass. A read
+  // already in flight finishes against the opening that requested it.
+  property var openingSync: ({ conflicts: [], merged: [], pruned: false })
+  property var pinsReadSync: null
+  property var missingImageUrls: ({})
+  readonly property string imageSyncError: "This image has not synced to this machine yet"
+  property string pendingStoreReadError: ""
   property var pendingPinsReadCallbacks: []
   property var pinsReadCallbacks: []
   property var pendingImageReleases: []
@@ -125,6 +130,11 @@ Item {
   property string confirmListId: ""
   property string confirmListName: ""
   property string footerNotice: ""
+  property bool pendingMergeNotice: false
+  // The panel hides during an external action, and the editor replaces the footer.
+  readonly property bool canShowMergeNotice: pendingMergeNotice && opened && !externalBusy && !editorOpen
+    && !historyError && !pinsError
+  onCanShowMergeNoticeChanged: if (root.canShowMergeNotice) Qt.callLater(root.showPendingMergeNotice)
 
   property bool actionsOpen: false
   property bool actionsFromEditor: false
@@ -306,6 +316,15 @@ Item {
 
   onTypeFilterChanged: Qt.callLater(root.ensureActiveFilterVisible)
   onActiveListIdChanged: Qt.callLater(root.ensureActiveTabVisible)
+
+  component ImageStatusLabel: Text {
+    required property string fileStatus
+    text: fileStatus === "missing" ? "Not on this machine yet" : "Image could not be loaded"
+    textFormat: Text.PlainText
+    color: root.foreground
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.title
+  }
 
   // Hugeicons stroke-rounded icon from Icons.js, rendered as an SVG image on its 24-unit
   // grid at the item's device-pixel size. An Image, unlike a Shape, is clipped by every
@@ -645,6 +664,7 @@ Item {
 
   function open(payloadJson) {
     root.openGeneration++
+    root.openingSync = { conflicts: [], merged: [], pruned: false }
     // A pin error already seen is dropped; one that arrived while closed shows now.
     if (root.pinActionErrorShown) root.clearPinActionError()
     else if (root.pinActionError) root.pinActionErrorShown = true
@@ -1334,14 +1354,10 @@ Item {
         root.reportPinError("Pinned image path is invalid")
         return
       }
-      root.opened = false
-      if (mode === "open") {
-        Quickshell.execDetached(["omasnap", "--notify", entry.path])
-        return
-      }
-      var command = [root.omarchyPath + "/bin/omarchy-clipboard-paste-file"]
-      if (mode === "copy") command.push("--copy-only")
-      Quickshell.execDetached(command.concat([entry.mime, entry.path]))
+      var context = root.beginExternalAction(mode, entry.path)
+      context.savedImage = true
+      context.mime = entry.mime
+      root.runFileOperation(context, "check", "check", [entry.path])
       return
     }
     if (typeof entry.text !== "string" || entry.text.length === 0
@@ -1367,6 +1383,12 @@ Item {
       return item ? ClipboardHistory.entryText([item.entry], 0) : ""
     }
     return ClipboardHistory.entryText(root.history, row.historyIndex)
+  }
+
+  function showPendingMergeNotice() {
+    if (!root.canShowMergeNotice) return
+    root.pendingMergeNotice = false
+    root.showFooterNotice("Merged saved items from another machine")
   }
 
   function showFooterNotice(message) {
@@ -2530,10 +2552,20 @@ Item {
       return
     }
     var context = root.beginExternalAction(kind, row.path, suffix)
-    if (kind === "edit-image")
+    context.savedImage = row.stored && row.entryType === "image"
+    if (kind === "edit-image" && !context.savedImage)
       root.runFileOperation(context, "editor", "edit", [context.path, context.suffix])
     else
       root.runFileOperation(context, "check", "check", [context.path])
+  }
+
+  function setImageFileStatus(path, status) {
+    var url = String(Util.fileUrl(path))
+    if ((root.missingImageUrls[url] || "") === status) return
+    var updated = Object.assign({}, root.missingImageUrls)
+    if (status) updated[url] = status
+    else delete updated[url]
+    root.missingImageUrls = updated
   }
 
   function externalProcessFinished(context, phase, exitCode, output, errors) {
@@ -2542,10 +2574,34 @@ Item {
       root.finishExternalAction(context, "", false)
       return
     }
+    if (phase === "check" && context.savedImage) {
+      if (exitCode === 3) {
+        root.setImageFileStatus(context.path, "missing")
+        root.finishExternalAction(context, "", false)
+        root.reportPinError(root.imageSyncError, true)
+        return
+      }
+      if (root.pinActionError === root.imageSyncError) root.clearPinActionError()
+      root.setImageFileStatus(context.path, exitCode === 0 ? "" : "unavailable")
+    }
     if (exitCode !== 0) {
       var detail = errors.trim().replace(/\s+/g, " ").slice(0, 500)
       root.finishExternalAction(context, "Clipboard action failed" + (detail ? ": " + detail : " (exit " + exitCode + ")"), false)
       return
+    }
+    if (phase === "check" && context.savedImage) {
+      if (context.kind === "edit-image") {
+        root.runFileOperation(context, "editor", "edit", [context.path, context.suffix])
+        return
+      }
+      if (["paste", "copy", "open"].indexOf(context.kind) >= 0) {
+        var command = [root.omarchyPath + "/bin/omarchy-clipboard-paste-file"]
+        if (context.kind === "copy") command.push("--copy-only")
+        command = context.kind === "open" ? ["omasnap", "--notify", context.path] : command.concat([context.mime, context.path])
+        root.finishExternalAction(context, "", true)
+        Quickshell.execDetached(command)
+        return
+      }
     }
     if (phase === "picker") {
       var color = ClipboardHistory.colorDetails(output.trim())
@@ -2818,26 +2874,29 @@ Item {
     }
     if (afterRead) root.pinsReadCallbacks = root.pinsReadCallbacks.concat([afterRead])
     root.pinsReadInFlight = true
+    root.pinsReadSync = root.openingSync
     root.pinsReadFull = !recovery
-    root.pendingMigrationError = ""
+    root.pendingStoreReadError = ""
     root.readPinsFile("read-pins", function(result) {
       if (!recovery && result.status === "ok" && result.hasOld) root.migrateOldStore(result)
       else if (!recovery && result.status === "ok" && result.cleanupOld && result.fingerprint !== "absent")
         root.retireOldStore("absent", result)
       else {
         if (!recovery && result.status === "ok" && result.backupExists)
-          root.pendingMigrationError = "A migrated backup already exists; the old file was left in place"
-        root.completePinsRead(result)
+          root.pendingStoreReadError = "A migrated backup already exists; the old file was left in place"
+        if (result.status !== "ok") root.completePinsRead(result)
+        else if (recovery) root.restoreStoreImages(result)
+        else root.mergeConflictCopies(result)
       }
     })
   }
 
   // One bounded collector for both stores and the post-migration readback.
   // pinsReadInFlight covers the entire sequence, including image publication.
-  function readPinsFile(operation, callback) {
+  function readPinsFile(operation, callback, name) {
     root.pinsFileReadCallback = callback
     root.pinsReadTimedOut = false
-    pinsReadProcess.command = ["/usr/bin/env", "bash", root.filesHelper(), operation]
+    pinsReadProcess.command = ["/usr/bin/env", "bash", root.filesHelper(), operation].concat(name ? [name] : [])
     pinsReadProcess.running = true
     pinsReadWatchdog.restart()
   }
@@ -2850,14 +2909,16 @@ Item {
     var result = { status: "unreadable", store: ClipboardHistory.emptyStore() }
     if (!root.pinsReadTimedOut && (exitCode === 0 || exitCode === 3)) {
       var output = pinsReadOutput.text
-      var header = /^(absent|[0-9]+:[0-9]+:[0-9]+:-?[0-9]+) ([0123])\n/.exec(output)
-      if (header) {
+      var header = /^(absent|[0-9]+:[0-9]+:[0-9]+:-?[0-9]+) ([0123])((?: [^ \n]{1,80}){0,20})\n/.exec(output)
+      var conflicts = header && header[3] ? header[3].slice(1).split(" ") : []
+      if (header && conflicts.every(ClipboardHistory.isConflictName)) {
         var bytes = pinsReadOutput.data.byteLength - header[0].length
         if (exitCode === 3 && header[1] === "absent" && bytes === 0) result.status = "ok"
         else if (exitCode === 0 && header[1] !== "absent") {
           if (bytes > ClipboardHistory.maxPinsFileBytes) result.status = "oversized"
           else result = ClipboardHistory.parseStore(output.slice(header[0].length).replace(/^\uFEFF/, ""))
         }
+        result.conflicts = conflicts
         result.fingerprint = header[1]
         result.hasOld = header[2] === "1"
         result.cleanupOld = header[2] === "2"
@@ -2868,9 +2929,10 @@ Item {
     Qt.callLater(function() { callback(result) })
   }
 
+  // BASE is the validated main store, so conflict copies still merge into it.
   function migrationProblem(base, detail) {
-    root.pendingMigrationError = "Old saved items could not be moved (" + detail + "); they were left in place"
-    root.completePinsRead(base)
+    root.pendingStoreReadError = "Old saved items could not be moved (" + detail + "); they were left in place"
+    root.mergeConflictCopies(base)
   }
 
   function migrateOldStore(base) {
@@ -2880,7 +2942,7 @@ Item {
         return
       }
       if (old.fingerprint === "absent") {
-        root.completePinsRead(base)
+        root.mergeConflictCopies(base)
         return
       }
       root.mergeOldStore(base, old.store, old.fingerprint)
@@ -2894,21 +2956,10 @@ Item {
     var moved = ClipboardHistory.rerootImagePaths(oldStore, root.oldPinsImageDirectory, root.pinsImageDirectory)
     var merge = ClipboardHistory.mergeStores(movedBase, moved)
     if (merge.status !== "ok" && merge.status !== "noop") {
-      var limits = { "pins-full": "pin limit", "items-full": "saved item limit", "lists-full": "list count limit",
-        "list-full": "items per list limit", "file-size-limit": "4 MiB file limit",
-        "aggregate-text-limit": "aggregate text limit" }
-      root.migrationProblem(base, limits[merge.status] || "invalid merged store")
+      root.migrationProblem(base, root.mergeLimit(merge.status))
       return
     }
-    var names = []
-    var seen = Object.create(null)
-    merge.store.items.forEach(function(item) {
-      var name = item.entry.type === "image" && ClipboardHistory.privateImageName(item.entry.path, root.pinsImageDirectory)
-      if (name && !seen[name]) {
-        names.push(name)
-        seen[name] = true
-      }
-    })
+    var names = ClipboardHistory.storeImageNames(merge.store, root.pinsImageDirectory)
     var needsWrite = merge.status === "ok" || movedBase !== base.store || base.fingerprint === "absent"
     function copyNext(index) {
       if (index === names.length) {
@@ -2928,9 +2979,9 @@ Item {
     function verify(expected, failure) {
       root.readPinsFile("read-pins", function(current) {
         if (current.status !== "ok" || failure || current.fingerprint !== expected) {
-          root.reportPinError(current.status === "ok" ? (failure || root.savedItemsChanged) : root.pinsStatusMessage(current.status),
-            current.status !== "ok")
-          root.completePinsRead(current)
+          if (current.status === "ok") root.recordReadError(failure || root.savedItemsChanged, true)
+          if (current.status === "ok") root.restoreStoreImages(current)
+          else root.completePinsRead(current)
           return
         }
         root.retireOldStore(oldFingerprint, current)
@@ -2952,28 +3003,161 @@ Item {
     root.runWorkerJob("retire-old-store", [oldFingerprint, current.fingerprint], "", function(code, output, errors) {
       if (code === 4) {
         root.readPinsFile("read-pins", function(result) {
-          root.reportPinError(result.status === "ok" ? root.savedItemsChanged : root.pinsStatusMessage(result.status),
-            result.status !== "ok")
-          root.completePinsRead(result)
+          if (result.status === "ok") root.recordReadError(root.savedItemsChanged, true)
+          if (result.status === "ok") root.restoreStoreImages(result)
+          else root.completePinsRead(result)
         })
         return
       }
       if (code !== 0 || output !== "ok\n")
-        root.pendingMigrationError = root.jobError("Could not retire old saved items", code, errors)
-      root.completePinsRead(current)
+        root.pendingStoreReadError = root.jobError("Could not retire old saved items", code, errors)
+      root.mergeConflictCopies(current)
+    }, root.pinImageTimeout)
+  }
+
+  function mergeLimit(status) {
+    var limits = { "pins-full": "pin limit", "items-full": "saved item limit", "lists-full": "list count limit",
+      "list-full": "items per list limit", "file-size-limit": "4 MiB file limit",
+      "aggregate-text-limit": "aggregate text limit" }
+    return limits[status] || "invalid merged store"
+  }
+
+  function recordReadError(message, first) {
+    var previous = root.pendingStoreReadError
+    root.pendingStoreReadError = !previous ? message
+      : (first ? message + " · " + previous : previous + " · " + message)
+  }
+
+  function mergeConflictCopies(base) {
+    var names = base.conflicts.filter(function(name) {
+      if (root.pinsReadSync.merged.indexOf(name) >= 0) return false
+      if (root.pinsReadSync.conflicts.indexOf(name) >= 0) return true
+      if (root.pinsReadSync.conflicts.length >= 20) return false
+      root.pinsReadSync.conflicts.push(name)
+      return true
+    })
+    var store = base.store
+    var merged = []
+    function readNext(index) {
+      if (index === names.length) {
+        if (merged.length) root.commitConflictMerge(base, store, merged)
+        else root.restoreStoreImages(base)
+        return
+      }
+      var name = names[index]
+      root.readPinsFile("read-conflict", function(copy) {
+        if (copy.fingerprint === "absent") {
+          readNext(index + 1)
+          return
+        }
+        if (copy.status !== "ok") root.recordReadError(name + " is " + copy.status)
+        else {
+          var merge = ClipboardHistory.mergeStores(store, copy.store)
+          if (merge.status !== "ok" && merge.status !== "noop") {
+            root.recordReadError("Could not merge saved items (" + root.mergeLimit(merge.status) + ")", true)
+            root.restoreStoreImages(base)
+            return
+          }
+          if (merge.status === "ok") store = merge.store
+          merged.push({ name: name, fingerprint: copy.fingerprint })
+        }
+        readNext(index + 1)
+      }, name)
+    }
+    readNext(0)
+  }
+
+  function commitConflictMerge(base, store, merged) {
+    function verify(expected, failure) {
+      root.readPinsFile("read-pins", function(current) {
+        if (current.status !== "ok" || current.fingerprint !== expected || failure) {
+          if (current.status === "ok") root.recordReadError(failure || root.savedItemsChanged, true)
+          if (current.status === "ok") root.restoreStoreImages(current)
+          else root.completePinsRead(current)
+          return
+        }
+        current.conflictsMerged = true
+        function removeNext(index) {
+          if (index === merged.length) {
+            root.restoreStoreImages(current)
+            return
+          }
+          var copy = merged[index]
+          root.runWorkerJob("remove-conflict", [copy.name, copy.fingerprint, current.fingerprint], "", function(code, output, errors) {
+            if (code === 5) {
+              verify(current.fingerprint, root.savedItemsChanged)
+              return
+            }
+            root.pinsReadSync.merged.push(copy.name)
+            if (code !== 0 || output !== "ok\n")
+              root.recordReadError(root.jobError("Could not remove " + copy.name, code, errors))
+            removeNext(index + 1)
+          }, root.pinsJobTimeout)
+        }
+        removeNext(0)
+      })
+    }
+    if (store === base.store) verify(base.fingerprint, "")
+    else {
+      var serialized = ClipboardHistory.serializeStore(store)
+      if (serialized.status === "ok") root.writeStoreFile(base.fingerprint, serialized.text, verify)
+      else {
+        root.recordReadError("Could not merge saved items (4 MiB file limit)", true)
+        root.restoreStoreImages(base)
+      }
+    }
+  }
+
+  function restoreStoreImages(result) {
+    var names = ClipboardHistory.storeImageNames(result.store, root.pinsImageDirectory)
+    var prune = root.pinsReadFull && !root.pinsReadSync.pruned
+    if (!prune && !names.length) {
+      root.missingImageUrls = {}
+      root.completePinsRead(result)
+      return
+    }
+    if (prune) root.pinsReadSync.pruned = true
+    // The worker prunes nothing while a conflict copy remains, and stops with status 4
+    // if the store is no longer the one read here. Then read it and restore without pruning.
+    var operands = prune ? ["--prune", result.fingerprint] : []
+    root.runWorkerJob("restore-images", operands, names.join("\n") + "\n", function(code, output, errors) {
+      if (prune && code === 4) {
+        root.readPinsFile("read-pins", function(current) {
+          if (current.status === "ok") {
+            if (result.conflictsMerged) current.conflictsMerged = true
+            root.restoreStoreImages(current)
+          } else root.completePinsRead(current)
+        })
+        return
+      }
+      if (code !== 0 || !output.endsWith("ok\n")) {
+        root.recordReadError(root.jobError("Could not restore saved images", code, errors))
+        // Nothing was confirmed; a later image action still checks its own file.
+        root.missingImageUrls = {}
+      } else {
+        var missing = {}
+        output.trim().split("\n").slice(0, -1).forEach(function(name) {
+          var unavailable = name.charAt(0) === "!"
+          if (unavailable) name = name.slice(1)
+          missing[String(Util.fileUrl(root.pinsImageDirectory + "/" + name))] = unavailable ? "unavailable" : "missing"
+        })
+        root.missingImageUrls = missing
+      }
+      root.completePinsRead(result)
     }, root.pinImageTimeout)
   }
 
   function completePinsRead(result) {
+    if (result.status !== "ok") root.missingImageUrls = {}
     root.pinsFingerprint = result.status === "ok" ? result.fingerprint : ""
     root.pinsStatus = result.status
     root.pinsError = result.status === "ok" ? "" : root.pinsStatusMessage(result.status)
     if (result.status === "ok") root.clearPinActionError(true)
     if (root.pinsReadFull) {
-      if (root.migrationError && root.pinActionError === root.migrationError) root.clearPinActionError()
-      root.migrationError = root.pendingMigrationError
-      root.pendingMigrationError = ""
-      if (root.migrationError) root.reportPinError(root.migrationError)
+      if (root.storeReadError && root.pinActionError === root.storeReadError) root.clearPinActionError()
+      root.storeReadError = result.status === "ok" ? root.pendingStoreReadError : ""
+      root.pendingStoreReadError = ""
+      if (root.storeReadError) root.reportPinError(root.storeReadError)
     }
     // A recovery read keeps the list card, or the confirmation that returns to one,
     // even when the user has since moved between them (Escape back to All lists).
@@ -2982,6 +3166,7 @@ Item {
         && (root.listPickerOpen ? root.listPickerMode !== "save" : !!root.listPickerReturn))
       keepGeneration = root.listPickerGeneration
     root.setStore(result.store, keepGeneration)
+    if (result.conflictsMerged) root.pendingMergeNotice = true
     root.pinsReadCompleting = true
     root.pinsReadInFlight = false
     var callbacks = root.pinsReadCallbacks
@@ -3080,7 +3265,7 @@ Item {
   // timed out; the callback still runs exactly once.
   function runWorkerJob(operation, operands, input, callback, timeout) {
     var groupJob = operation === "write-pins" || operation === "pin-image" || operation === "unpin-image"
-      || operation === "migrate-image" || operation === "retire-old-store"
+      || operation === "migrate-image" || operation === "retire-old-store" || operation === "restore-images" || operation === "remove-conflict"
     var token = groupJob ? root.jobToken() : ""
     var properties = {
       phase: operation,
@@ -3285,6 +3470,7 @@ Item {
       }
       // The copy is published before the pins file refers to it. The callback's
       // write starts synchronously, so it sees the opening that began the copy.
+      root.setImageFileStatus(report[2], "")
       root.publishedImageGeneration = generation
       try {
         onPublished({ type: "image", path: report[2], mime: entry.mime, capturedAt: entry.capturedAt },
@@ -3590,12 +3776,13 @@ Item {
       // A pins job's random token, in its environment; stop-group signals the group
       // only while a member carries it, so a reused group number is never touched.
       property string token: ""
+      readonly property int outputLimit: phase === "restore-images" ? 71003 : 4096
       property string output: ""
       property string errors: ""
 
       stdout: SplitParser {
         onRead: function(data) {
-          if (job.output.length < 4096) job.output += (data + "\n").slice(0, 4096 - job.output.length)
+          if (job.output.length < job.outputLimit) job.output += (data + "\n").slice(0, job.outputLimit - job.output.length)
         }
       }
       stderr: SplitParser {
@@ -4280,7 +4467,7 @@ Item {
                         id: thumbnail
                         anchors.fill: parent
                         visible: false
-                        source: avatar.isColor ? "" : row.previewImage
+                        source: avatar.isColor || (row.stored && root.missingImageUrls[row.previewImage]) ? "" : row.previewImage
                         sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
                         sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
                         fillMode: Image.PreserveAspectCrop
@@ -4771,10 +4958,19 @@ Item {
                   }
                 }
 
+                ImageStatusLabel {
+                  anchors.centerIn: parent
+                  fileStatus: previewPane.activeRow ? (root.missingImageUrls[previewPane.activeRow.previewImage] || "") : ""
+                  visible: !!previewPane.activeRow && previewPane.activeRow.stored && previewPane.activeRow.entryType === "image"
+                    && (!!fileStatus || compactImage.status === Image.Error)
+                }
+
                 Image {
+                  id: compactImage
                   visible: previewPane.activeRow && previewPane.activeRow.previewImage
                   anchors.fill: parent
-                  source: previewPane.activeRow ? previewPane.activeRow.previewImage : ""
+                  source: previewPane.activeRow && !(previewPane.activeRow.stored && root.missingImageUrls[previewPane.activeRow.previewImage])
+                    ? previewPane.activeRow.previewImage : ""
                   sourceSize.width: Math.max(1, root.cardWidth)
                   sourceSize.height: Math.max(1, root.cardHeight)
                   fillMode: Image.PreserveAspectFit
@@ -4914,13 +5110,22 @@ Item {
           anchors.bottom: expandedTruncation.top
         }
 
+        ImageStatusLabel {
+          anchors.centerIn: expandedBody
+          fileStatus: root.missingImageUrls[root.expandedImage] || ""
+          visible: root.expandedKind === "image" && !!previewPane.activeRow && previewPane.activeRow.stored
+            && previewPane.activeRow.entryType === "image"
+            && (!!fileStatus || expandedPicture.status === Image.Error)
+        }
+
         Image {
+          id: expandedPicture
           visible: root.expandedKind === "image"
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: expandedBody.top
           anchors.bottom: expandedTruncation.top
-          source: root.expandedImage
+          source: root.expandedSource && root.expandedSource.itemId && root.missingImageUrls[root.expandedImage] ? "" : root.expandedImage
           sourceSize.width: Math.max(1, root.cardWidth)
           sourceSize.height: Math.max(1, root.cardHeight)
           fillMode: Image.PreserveAspectFit

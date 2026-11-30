@@ -1520,6 +1520,23 @@ function serializeStore(store) {
   return { status: "ok", text: text, store: validated.store }
 }
 
+function isConflictName(name) {
+  return typeof name === "string" && /^saved-items\.sync-conflict-[0-9]{8}-[0-9]{6}-[A-Z2-7]{7}\.json$/.test(name)
+}
+
+function storeImageNames(store, directory) {
+  var names = []
+  var seen = Object.create(null)
+  store.items.forEach(function(item) {
+    var name = item.entry.type === "image" && privateImageName(item.entry.path, directory)
+    if (name && !seen[name]) {
+      names.push(name)
+      seen[name] = true
+    }
+  })
+  return names
+}
+
 function privateImageName(path, directory) {
   var prefix = directory.replace(/\/+$/, "") + "/"
   if (typeof path !== "string" || path.indexOf(prefix) !== 0) return ""
@@ -1659,7 +1676,7 @@ function mergeStores(base, other) {
         var number = 2
         do {
           var suffix = " " + number++
-          var stem = list.name.slice(0, maxListNameLength - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd()
+          var stem = list.name.slice(0, maxListNameLength - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trim()
           name = stem + suffix
         } while (usedNames[name.toLowerCase()])
         usedNames[name.toLowerCase()] = true
@@ -2757,6 +2774,8 @@ if (typeof module !== "undefined") {
     parseStore: parseStore,
     serializeStore: serializeStore,
     mergeStores: mergeStores,
+    isConflictName: isConflictName,
+    storeImageNames: storeImageNames,
     rerootImagePaths: rerootImagePaths,
     storePins: storePins,
     findSavedItem: findSavedItem,

@@ -36,6 +36,10 @@ class PinError(Exception):
     """A failure already described in the worker's own diagnostic wording."""
 
 
+class ContentMismatch(PinError):
+    """The staged bytes have a different digest from their expected name."""
+
+
 def _report(message):
     sys.stderr.write("Clipboard files: %s\n" % message)
 
@@ -195,7 +199,7 @@ def pin(directory, source, suffix, expected_name=None):
             raise _failure("Unable to flush the pinned image", error) from None
         name = "%s.%s" % (digest.hexdigest(), suffix)
         if expected_name is not None and name != expected_name:
-            raise PinError("The old pinned image does not match its content name.")
+            raise ContentMismatch("The pinned image does not match its content name.")
         created = True
         try:
             # The kernel refuses an existing name; nothing is ever replaced.

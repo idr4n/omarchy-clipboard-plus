@@ -138,7 +138,7 @@ process_group() {
 # killing only this shell and orphaning them. setsid execs in place when its caller
 # is not a group leader, so the process ID the overlay holds stays the same.
 case ${1-} in
-  pin-image|unpin-image|write-pins|migrate-image|retire-old-store)
+  pin-image|unpin-image|write-pins|migrate-image|retire-old-store|remove-conflict|restore-images)
     if [[ $(process_group) != "$$" ]]; then
       [[ -z ${CLIPBOARD_PLUS_OWN_GROUP-} ]] || fail 'Unable to start the worker in its own process group.'
       command -v setsid > /dev/null 2>&1 || fail 'setsid is unavailable.' 127
@@ -168,6 +168,13 @@ case ${1-} in
   unpin-image)
     (( $# == 3 )) && [[ $3 == absent || $3 =~ $fingerprint_pattern ]] || fail 'Expected unpin-image PATH FINGERPRINT.' ;;
   read-pins|read-old-pins) (( $# == 1 )) || fail 'Unexpected read argument.' ;;
+  read-conflict) (( $# == 2 )) || fail 'Expected read-conflict NAME.' ;;
+  remove-conflict)
+    (( $# == 4 )) && [[ $3 =~ $fingerprint_pattern && ( $4 == absent || $4 =~ $fingerprint_pattern ) ]] \
+      || fail 'Expected remove-conflict NAME COPY_FINGERPRINT STORE_FINGERPRINT.' ;;
+  restore-images)
+    (( $# == 1 )) || { (( $# == 3 )) && [[ $2 == --prune && ( $3 == absent || $3 =~ $fingerprint_pattern ) ]]; } \
+      || fail 'Expected restore-images [--prune STORE_FINGERPRINT].' ;;
   paste-text) (( $# == 2 )) || fail 'Expected paste-text copy|paste.' ;;
   open-text) (( $# == 1 )) || fail 'Expected open-text.' ;;
   write-pins)
@@ -181,11 +188,21 @@ case ${1-} in
   *) fail 'Unknown file operation.' ;;
 esac
 case $1 in
-  pin-image|unpin-image|read-pins|read-old-pins|migrate-image|retire-old-store|write-pins|open-text)
+  pin-image|unpin-image|read-pins|read-old-pins|read-conflict|remove-conflict|restore-images|migrate-image|retire-old-store|write-pins|open-text)
     [[ ${HOME-} == /* ]] || fail 'HOME must be an absolute path.' ;;
 esac
 
 case $1 in
+  check)
+    valid_path "$2" || fail 'Source must be an absolute path of at most 4096 characters without line breaks.'
+    locate_helper ClipboardStore.py
+    trap - EXIT HUP INT TERM
+    abort_if_interrupted
+    if [[ ${HOME-} == /* && ${2%/*} == "$pins_images" ]]; then
+      exec "$interpreter" -I -S -B "$helper" check-saved-image "${2##*/}"
+    fi
+    exec "$interpreter" -I -S -B "$helper" check-source "$2"
+    ;;
   stop-group)
     # The watchdog for a pins job. Clipboard.qml gives each pins job a random token
     # in its environment (CLIPBOARD_PLUS_JOB_TOKEN). The group is signalled only
@@ -287,7 +304,7 @@ case $1 in
     staging_file=
     exit 0
     ;;
-  read-pins|read-old-pins|write-pins|migrate-image|retire-old-store)
+  read-pins|read-old-pins|read-conflict|remove-conflict|restore-images|write-pins|migrate-image|retire-old-store)
     locate_helper ClipboardStore.py
     trap - EXIT HUP INT TERM
     abort_if_interrupted
@@ -315,8 +332,6 @@ valid_path "$source" || fail 'Source must be an absolute path of at most 4096 ch
 abort_if_interrupted
 
 case $1 in
-  check)
-    ;;
   copy)
     destination=$3
     valid_path "$destination" || fail 'Destination must be an absolute path of at most 4096 characters without line breaks.'

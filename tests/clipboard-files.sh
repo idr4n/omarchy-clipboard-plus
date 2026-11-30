@@ -162,6 +162,9 @@ mkdir -p -- "$pin_home"
 pin_digest=$(sha256sum -- "$source")
 pin_digest=${pin_digest%% *}
 pinned=$pin_directory/$pin_digest.png
+expect_success env -u HOME bash "$worker" check "$source"
+expect_failure 3 env -u HOME bash "$worker" check "/.local/share/io.github.idr4n.clipboard-plus/images/$pin_digest.png"
+expect_failure 3 env HOME= bash "$worker" check "/.local/share/io.github.idr4n.clipboard-plus/images/$pin_digest.png"
 
 expect_pinned() {
   local expected=$1 disposition=$2
@@ -424,9 +427,9 @@ sys.path.insert(0, os.environ["TEST_PLUGIN_DIR"])
 import ClipboardStore as store
 
 operation = sys.argv[1]
-if operation in ("migrate-image", "pin-image"):
+if operation in ("migrate-image", "pin-image", "restore-images"):
     owner, method = store.images.os, "link"
-elif operation == "unpin-image":
+elif operation == "remove-conflict":
     owner, method = store.images.os, "unlink"
 else:
     owner, method = store, "rename_no_replace"
@@ -447,7 +450,7 @@ interrupt_worker() {
   local when=$1 status=0
   shift
   env HOME="$pin_home" TEST_PLUGIN_DIR="$repository" TEST_INTERRUPT="$when" \
-    bash "$scratch/interrupt-worker/ClipboardFiles.sh" "$@" > "$scratch/stdout" 2> "$scratch/stderr" &
+    bash "$scratch/interrupt-worker/ClipboardFiles.sh" "$@" <&0 > "$scratch/stdout" 2> "$scratch/stderr" &
   wait "$!" 2>> "$scratch/stderr" || status=$?
   (( status == 143 )) || fail "Expected TERM to stop $1, got $status."
 }
@@ -463,10 +466,10 @@ HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
 [[ $(head -n1 "$scratch/stdout") == "$expected 2" ]] || fail 'Interrupted cleanup was not reported.'
 expect_success "${retire[@]}" absent "$expected"
 cmp -- "$pins_file" "$old_store.migrated"
-[[ ! -e $old_store && ! -e $old_images/$pin_digest.png && -e $old_images/$pin_digest.gif && -e $old_images/$pin_digest.jpg ]] || fail 'Retirement did not preserve unverified copies.'
+[[ ! -e $old_store && ! -e $old_images/$pin_digest.png && -e $old_images/$pin_digest.gif && ! -e $old_images/$pin_digest.jpg ]] || fail 'Retirement did not preserve unverified copies.'
 HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
 [[ $(head -n1 "$scratch/stdout") == "$expected 0" ]] || fail 'Completed cleanup was requested again.'
-rm -- "$old_images/$pin_digest.gif" "$old_images/$pin_digest.jpg"
+rm -- "$old_images/$pin_digest.gif"
 [[ $(fingerprint "$old_store.migrated") == "$legacy" ]] || fail 'Cleanup changed the backup.'
 mv "$old_store.migrated" "$old_store"
 expect_success "${retire[@]}" "$legacy" "$expected"
@@ -486,6 +489,18 @@ HOME=$pin_home bash "$worker" unpin-image "$pin_directory/$cancel_digest.png" "$
 HOME=$pin_home bash "$worker" pin-image "$scratch/cancel-source.png" png > "$scratch/stdout" || fail 'Pinning the test image failed.'
 printf 'created\n%s\nok\n' "$pin_directory/$cancel_digest.png" | cmp -- - "$scratch/stdout" || fail 'Wrong pin-image report.'
 HOME=$pin_home bash "$worker" unpin-image "$pin_directory/$cancel_digest.png" "$expected" > /dev/null || fail 'Removing the test image failed.'
+
+# Stop only the worker PID at the unlink/link, preserving the conflict and
+# keeping the restore target absent, with the sole backup still available.
+conflict=saved-items.sync-conflict-20261129-120000-ABC2DEF.json
+cp "$pins_file" "$pin_data/$conflict"
+interrupt_worker before remove-conflict "$conflict" "$(fingerprint "$pin_data/$conflict")" "$expected"
+cmp "$pins_file" "$pin_data/$conflict"
+rm "$pin_data/$conflict"
+printf '%s\n' "$cancel_digest.png" > "$scratch/restore-request"
+interrupt_worker before restore-images < "$scratch/restore-request"
+[[ ! -e $pin_directory/$cancel_digest.png ]] || fail 'A cancelled restore published its image.'
+cmp "$old_state/clipboard-plus-released/$cancel_digest.png" "$scratch/cancel-source.png"
 
 # A pins job runs as its own process-group leader, and stop-group (the overlay's
 # watchdog) ends the whole group, but only while a member carries the job's token.
@@ -857,6 +872,7 @@ interpreter=/usr/bin/python3
 [[ -x $interpreter ]] || fail 'The system Python 3 interpreter is unavailable.'
 "$interpreter" -I -S -B "$repository/tests/clipboard-copy.py" || fail 'Copy helper regressions failed.'
 "$interpreter" -I -S -B "$repository/tests/clipboard-pins.py" || fail 'Pinned-image helper regressions failed.'
+"$interpreter" -I -S -B "$repository/tests/clipboard-store.py" || fail 'Store sync and image recovery regressions failed.'
 # The favicon helper's regressions use a loopback TLS server and a throwaway test CA
 # (openssl); none of them contacts the internet.
 command -v openssl > /dev/null || fail 'openssl is required for the favicon helper regressions.'

@@ -2371,4 +2371,16 @@ for (const hasLists of [true, false]) {
   }
 }
 
+{
+  const name = "saved-items.sync-conflict-20261130-090123-ABC2DEF.json";
+  assert.equal(history.isConflictName(name), true);
+  for (const invalid of [null, "../" + name, name + "\n", name + ".bak", name.toLowerCase(), name.replace("ABC2", "ABC1"), name.replace("090123", "90123")])
+    assert.equal(history.isConflictName(invalid), false);
+  const dir = "/home/fixture/images";
+  const image = "a".repeat(64) + ".jpg";
+  const entries = [{type: "text", text: "note"}, {type: "image", path: dir + "/" + image},
+    {type: "image", path: dir + "/" + image}, {type: "image", path: dir + "/sub/" + image}];
+  assert.deepEqual(history.storeImageNames({items: entries.map(entry => ({entry}))}, dir), [image]);
+}
+
 console.log("clipboard history model: ok");

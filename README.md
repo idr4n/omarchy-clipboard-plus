@@ -203,10 +203,10 @@ the selected entry. Matching pins stay first on the Clipboard tab under
 `PINNED · n`. Their history copies are hidden, and Recent numbering starts at
 `01`. Pins are newest first. At 50 pins, unpin an entry to make room.
 
-Pins and lists share Clipboard Plus's own `~/.local/state/omarchy/clipboard-plus-pins.json`
+Pins and lists share Clipboard Plus's own `~/.local/share/io.github.idr4n.clipboard-plus/saved-items.json`
 (mode 600), so both survive the stock 500-entry limit and *Clear history*.
 A saved image gets a private copy named by the SHA-256 of its bytes in
-`~/.local/state/omarchy/clipboard-plus-pins/` (mode 700). The copy is released
+`images/` beside that file (mode 700). The copy is released
 when the last saved item using it is removed. A copied `file://` image stays a plain text
 entry. Oversized text placeholders cannot be pinned because their contents are
 not retained.
@@ -290,17 +290,46 @@ Its subtitle ends with the first list name and the number of additional lists,
 such as `Work +1`. Recent hides the history copies of the saved items shown
 above it. Clearing the query returns to pins and recent history.
 
-The shared `clipboard-plus-pins.json` file now uses `version: 2`. A `version: 1`
-file is converted in memory on read and rewritten only on the next change to
-pins or lists. **Downgrading:** Clipboard Plus 1.1.0 reports a version 2 file
-as invalid and disables pinning, and 1.0.0 has no pins and ignores the file.
-Neither changes it, so upgrading again restores the pins and lists.
+The shared `saved-items.json` file uses `version: 2`. Clipboard Plus can also
+read version 1 pins. After the move to the data folder, versions before 1.3.0
+look in the old location. Upgrading again makes the saved pins and lists visible.
 
 A missing file means no pins or lists. If the file is invalid, empty, oversized,
 or unreadable, the footer reports the error and changes to pins and lists are
 disabled until the file is fixed. The file is preserved and history still works.
 `Ctrl+R` reloads all three. *Clear history* keeps every pin and list. Its
 confirmation counts pinned entries and unique list items, counting each item once.
+
+## Sync between machines
+
+To share pins, lists and their images, update Clipboard Plus on every machine and
+open it once. It moves existing saved items into
+`~/.local/share/io.github.idr4n.clipboard-plus/` and keeps the old store as
+`~/.local/state/omarchy/clipboard-plus-pins.json.migrated`.
+
+Share that data folder in Syncthing only between Omarchy machines you trust with
+your saved clipboard contents. Use the same folder ID on each machine and leave
+permission syncing on (the default). File versioning is recommended so you can recover
+earlier changes. Both machines need the same user name and home directory because
+saved image paths are absolute. To ignore the short-lived staging file, you can
+add `.saved-items.json.*` on its own line in the folder's `.stignore`.
+
+The first sync between machines that already had saved items usually leaves a
+conflict copy. The next time you open Clipboard Plus, it merges both sets of
+items and removes the copy after checking the saved result. Both machines' items
+are kept, so an item deleted while the machines were apart can come back.
+If the copy is invalid or the merged store would exceed a limit, the footer
+explains the problem and the copy stays in place.
+
+An image can arrive after its pin or list entry. Its preview says *Not on this
+machine yet*. Once the file arrives, try the action again or reopen the overlay.
+Removing the last reference to an image moves the file into the private local
+`~/.local/state/omarchy/clipboard-plus-released/` folder. Migration also moves
+verified old image copies there. On opening, Clipboard Plus restores missing
+images by content, even when their extensions differ. It then prunes released
+copies older than 30 days whose content is absent from the current saved items.
+It prunes nothing while a conflict copy remains, and it stops if the saved items
+change while it runs.
 
 ## Actions menu
 
@@ -412,9 +441,11 @@ contain sensitive information.
 The plugin:
 
 - reads and updates `~/.local/state/omarchy/clipboard-history.json`;
-- stores pins and lists in its own `~/.local/state/omarchy/clipboard-plus-pins.json` and
-  saved-image copies in `~/.local/state/omarchy/clipboard-plus-pins/`, written
+- stores pins and lists in its own `~/.local/share/io.github.idr4n.clipboard-plus/saved-items.json` and
+  saved-image copies in its adjacent `images/` folder, written
   atomically with the same entry validation and size limits as history;
+- keeps released image copies in `~/.local/state/omarchy/clipboard-plus-released/`
+  for at least 30 days;
 - refuses raw history files over 4 MiB before JSON parsing and retains the
   first 300 disk positions;
 - represents individual text entries over 1,048,576 code units as
@@ -457,8 +488,9 @@ omarchy plugin remove io.github.idr4n.clipboard-plus
 
 Run the manifest validator, QML linter, model tests, and helper tests from the
 repository root. `tests/clipboard-files.sh` also runs the Python copy,
-pinned-image, and favicon regressions; the favicon tests need `openssl` for a
-throwaway test CA and use only a loopback TLS server, never the internet:
+pinned-image, saved-items store and image-recovery, and favicon regressions;
+the favicon tests need `openssl` for a throwaway test CA and use only a
+loopback TLS server, never the internet:
 
 ```sh
 omarchy plugin validate .
