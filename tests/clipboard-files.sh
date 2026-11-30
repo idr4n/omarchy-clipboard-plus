@@ -156,21 +156,22 @@ expect_original
 
 # Pinned images: content-named private copies in a fixed directory under HOME.
 pin_home=$scratch/pin-home
-pin_directory=$pin_home/.local/state/omarchy/clipboard-plus-pins
+pin_data=$pin_home/.local/share/io.github.idr4n.clipboard-plus
+pin_directory=$pin_data/images
 mkdir -p -- "$pin_home"
 pin_digest=$(sha256sum -- "$source")
 pin_digest=${pin_digest%% *}
 pinned=$pin_directory/$pin_digest.png
 
 expect_pinned() {
-  local expected=$1
-  shift
+  local expected=$1 disposition=$2
+  shift 2
   HOME=$pin_home "$@" > "$scratch/stdout" 2> "$scratch/stderr" || fail "Expected pinned image: $*"
-  printf '%s\nok\n' "$expected" | cmp -- - "$scratch/stdout" || fail 'Pinning did not print exactly the pinned path and ok.'
+  printf '%s\n%s\nok\n' "$disposition" "$expected" | cmp -- - "$scratch/stdout" || fail 'Incorrect image publication report.'
   [[ ! -s $scratch/stderr ]] || fail 'Unexpected pinning diagnostic.'
 }
 
-expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+expect_pinned "$pinned" created bash "$worker" pin-image "$source" png
 cmp -- "$source" "$pinned" || fail 'Pinned image differs from the source bytes.'
 [[ ! $source -ef $pinned ]] || fail 'Pinned image is a hard link to the original.'
 [[ $(stat -c '%a' -- "$pinned") == 600 ]] || fail 'Pinned image is not private.'
@@ -178,11 +179,11 @@ cmp -- "$source" "$pinned" || fail 'Pinned image differs from the source bytes.'
 expect_only_child "$pin_directory" "$pinned"
 expect_original
 # Pinning identical bytes again reuses the same file.
-expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+expect_pinned "$pinned" reused bash "$worker" pin-image "$source" png
 expect_only_child "$pin_directory" "$pinned"
 # An existing directory is made private again.
 chmod 755 -- "$pin_directory"
-expect_pinned "$pinned" bash "$worker" pin-image "$source" png
+expect_pinned "$pinned" reused bash "$worker" pin-image "$source" png
 [[ $(stat -c '%a' -- "$pin_directory") == 700 ]] || fail 'Pinned-image directory permissions were not restored.'
 
 # A different file, symlink, or directory under the content name is never replaced.
@@ -206,7 +207,7 @@ for kind in regular symlink directory; do
   rm -rf -- "$second_pinned"
 done
 cmp -- "$scratch/protected-expected" "$scratch/protected" || fail 'A pinned-name symlink target was modified.'
-expect_pinned "$second_pinned" bash "$worker" pin-image "$scratch/second.webp" webp
+expect_pinned "$second_pinned" created bash "$worker" pin-image "$scratch/second.webp" webp
 # Identical bytes are reused only from this user's private, singly linked copy.
 chmod 644 -- "$second_pinned"
 expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch/second.webp" webp
@@ -215,7 +216,7 @@ chmod 600 -- "$second_pinned"
 ln -- "$second_pinned" "$scratch/second-hard-link"
 expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch/second.webp" webp
 rm -f -- "$scratch/second-hard-link"
-expect_pinned "$second_pinned" bash "$worker" pin-image "$scratch/second.webp" webp
+expect_pinned "$second_pinned" reused bash "$worker" pin-image "$scratch/second.webp" webp
 # The helper itself refuses a fifo or other non-regular source without blocking.
 mkfifo -- "$scratch/fifo.png"
 expect_failure 1 timeout 10 /usr/bin/python3 -I -S -B "$repository/ClipboardPins.py" pin "$pin_directory" "$scratch/fifo.png" png
@@ -230,64 +231,104 @@ expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$source" 'png/..
 expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image relative.png png
 expect_failure 1 env HOME="$pin_home" bash "$worker" pin-image "$scratch" png
 expect_failure 1 env HOME=relative bash "$worker" pin-image "$source" png
-mkdir -p -- "$scratch/link-home/.local/state/omarchy" "$scratch/elsewhere"
-ln -s -- "$scratch/elsewhere" "$scratch/link-home/.local/state/omarchy/clipboard-plus-pins"
+link_data=$scratch/link-home/.local/share/io.github.idr4n.clipboard-plus
+mkdir -p -- "${link_data%/*}" "$scratch/elsewhere"
+ln -s -- "$scratch/elsewhere" "$link_data"
 expect_failure 1 env HOME="$scratch/link-home" bash "$worker" pin-image "$source" png
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" read-pins
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" write-pins absent < /dev/null
+rm -- "$link_data"
+mkdir -- "$link_data"
+ln -s -- "$scratch/elsewhere" "$link_data/images"
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" migrate-image "$pin_digest.png"
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" pin-image "$source" png
+expect_failure 1 env HOME="$scratch/link-home" bash "$worker" read-pins
 elsewhere_children=("$scratch/elsewhere"/*)
-(( ${#elsewhere_children[@]} == 0 )) || fail 'Pinning followed a symlinked pinned-image directory.'
+(( ${#elsewhere_children[@]} == 0 )) || fail 'A symlinked directory was followed.'
 
 # Unpinning removes only content-named regular files directly inside that directory.
-for outside in "$source" "$pin_directory/../clipboard-plus-pins/$pin_digest.png" "$pin_directory/./$pin_digest.png" \
+for outside in "$source" "$pin_directory/../images/$pin_digest.png" "$pin_directory/./$pin_digest.png" \
     "$pin_directory/notes.png" "$pin_directory/$pin_digest.exe" "$pin_directory" "$pin_directory/" relative.png; do
-  expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$outside"
+  expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$outside" absent
 done
 expect_original
 [[ -f $pinned ]] || fail 'A refused unpin removed the pinned image.'
-expect_failure 1 env HOME="$scratch/elsewhere-home" bash "$worker" unpin-image "$pinned"
+expect_failure 1 env HOME="$scratch/elsewhere-home" bash "$worker" unpin-image "$pinned" absent
 [[ -f $pinned ]] || fail 'Unpinning trusted another HOME.'
-HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned"
+expect_failure 4 env HOME="$pin_home" bash "$worker" unpin-image "$pinned" 1:2:3:4
+[[ -f $pinned ]] || fail 'A stale release removed the image.'
+HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned" absent
 [[ ! -e $pinned ]] || fail 'Unpinning did not remove the pinned image.'
-HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned"
+HOME=$pin_home expect_success bash "$worker" unpin-image "$pinned" absent
 ln -s -- "$scratch/protected" "$pinned"
-expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned"
+expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned" absent
 [[ -L $pinned ]] || fail 'Unpinning removed a symlink.'
 rm -f -- "$pinned"
 mkdir -- "$pinned"
-expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned"
+expect_failure 1 env HOME="$pin_home" bash "$worker" unpin-image "$pinned" absent
 [[ -d $pinned ]] || fail 'Unpinning removed a directory.'
 rmdir -- "$pinned"
 expect_failure 1 env HOME="$scratch/link-home" bash "$worker" unpin-image \
-  "$scratch/link-home/.local/state/omarchy/clipboard-plus-pins/$pin_digest.png"
+  "$link_data/images/$pin_digest.png" absent
 
 # The pins file: bounded reads, and complete, private, atomic replacement.
-pins_file=$pin_home/.local/state/omarchy/clipboard-plus-pins.json
-# A missing file (no pins yet, writable) is status 3 with no output; an existing
-# empty file is read as it is, so the caller can refuse it instead of replacing it.
+pins_file=$pin_data/saved-items.json
+fingerprint() {
+  /usr/bin/python3 -I -c 'import os,sys; s=os.stat(sys.argv[1]); print(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,sep=":")' "$1"
+}
 read_status=0
 HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || read_status=$?
-(( read_status == 3 )) && [[ ! -s $scratch/stdout && ! -s $scratch/stderr ]] || fail 'A missing pins file must report status 3 and nothing else.'
-mkdir -p -- "${pins_file%/*}"
+(( read_status == 3 )) && [[ $(< "$scratch/stdout") == 'absent 0' && ! -s $scratch/stderr ]] || fail 'Missing store status is wrong.'
 : > "$pins_file"
-HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || fail 'Reading an empty pins file failed.'
-[[ ! -s $scratch/stdout && ! -s $scratch/stderr ]] || fail 'An empty pins file must read as empty output.'
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" || fail 'Reading an empty pins file failed.'
+[[ $(< "$scratch/stdout") == "$(fingerprint "$pins_file") 0" ]] || fail 'Wrong empty store header.'
 rm -f -- "$pins_file"
+
+expected=absent
+write_store() {
+  HOME=$pin_home bash "$worker" write-pins "$expected" > "$scratch/stdout" || fail 'Guarded write failed.'
+  expected=$(fingerprint "$pins_file")
+  printf '%s\nok\n' "$expected" | cmp -- - "$scratch/stdout" || fail 'Wrong published fingerprint.'
+}
 printf '{"version":2,"items":[{"id":"i1","entry":{"type":"text","text":"first"},"savedAt":"t"}],"pinned":["i1"],"lists":[]}\n' > "$scratch/pins-first.json"
-HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
+write_store < "$scratch/pins-first.json"
 cmp -- "$scratch/pins-first.json" "$pins_file" || fail 'Written pins differ from the input.'
 [[ $(stat -c '%a' -- "$pins_file") == 600 ]] || fail 'The pins file is not private.'
 HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" 2> "$scratch/stderr" || fail 'Reading pins failed.'
-cmp -- "$scratch/pins-first.json" "$scratch/stdout" || fail 'Read pins differ from the file.'
 [[ ! -s $scratch/stderr ]] || fail 'Unexpected pins read diagnostic.'
+[[ $(head -n 1 "$scratch/stdout") == "$expected 0" ]] || fail 'Wrong read fingerprint.'
+tail -n +2 "$scratch/stdout" | cmp -- "$scratch/pins-first.json" - || fail 'Read pins differ from the file.'
+[[ $(stat -c '%a' -- "$pin_data") == 700 ]] || fail 'The data directory is not private.'
+for mode in 644 400 000; do
+  chmod "$mode" "$pins_file"
+  HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
+  [[ $(stat -c '%a' "$pins_file") == 600 ]] || fail 'Store read did not restore mode 600.'
+done
+ln "$pins_file" "$scratch/linked-store"
+chmod 644 "$pins_file"
+expect_failure 1 env HOME="$pin_home" bash "$worker" read-pins
+[[ $(< "$scratch/stderr") == *'singly linked'* && $(stat -c '%a' "$scratch/linked-store") == 644 ]] || fail 'Hard-linked store was not safely refused.'
+rm "$scratch/linked-store"
+chmod 000 "$pins_file"
+expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins "$expected" < "$scratch/pins-first.json"
+chmod 600 "$pins_file"
+expect_failure 4 env HOME="$pin_home" bash "$worker" write-pins absent < "$scratch/pins-first.json"
+expect_failure 4 env HOME="$pin_home" bash "$worker" write-pins "1:2:3:4" < "$scratch/pins-first.json"
+[[ $(fingerprint "$pins_file") == "$expected" ]] || fail 'Mismatch changed the saved file.'
+mv -- "$pins_file" "$pins_file.away"
+expect_failure 4 env HOME="$pin_home" bash "$worker" write-pins "$expected" < "$scratch/pins-first.json"
+[[ ! -e $pins_file ]] || fail 'Missing store was recreated after a mismatch.'
+mv -- "$pins_file.away" "$pins_file"
 pin_state_children() {
-  local children=("$pin_home/.local/state/omarchy"/.clipboard-plus-pins.json.*)
+  local children=("$pin_data"/.saved-items.json.*)
   (( ${#children[@]} == 0 )) || fail 'A pins write left a staging file.'
 }
 pin_state_children
 head -c 4194304 /dev/zero | tr '\0' ' ' > "$scratch/pins-limit.json"
 printf '{"version":2,"items":[],"pinned":[],"lists":[]}' | dd of="$scratch/pins-limit.json" conv=notrunc status=none
-HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-limit.json"
+write_store < "$scratch/pins-limit.json"
 cmp -- "$scratch/pins-limit.json" "$pins_file" || fail 'A pins file at the size limit was not written.'
-HOME=$pin_home expect_success bash "$worker" write-pins < "$scratch/pins-first.json"
+write_store < "$scratch/pins-first.json"
 # Truncated, v1, wrong-version, incomplete-shape, empty, and oversized input never replaces the file.
 printf '{"version":2,"items":[{"id":"cut' > "$scratch/pins-truncated.json"
 printf '[]' > "$scratch/pins-array.json"
@@ -302,26 +343,153 @@ printf '{"version":2,"items":[],"pinned":[],"lists":{}}\n' > "$scratch/pins-bad-
 : > "$scratch/pins-empty.json"
 { cat -- "$scratch/pins-limit.json"; printf ' '; } > "$scratch/pins-oversized.json"
 for input in truncated array v1 version no-items no-pinned no-lists bad-items bad-pinned bad-lists empty oversized; do
-  expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins < "$scratch/pins-$input.json"
+  expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins "$expected" < "$scratch/pins-$input.json"
   cmp -- "$scratch/pins-first.json" "$pins_file" || fail "A $input pins write replaced the file."
   pin_state_children
 done
 HOME=$pin_home bash "$worker" read-pins < /dev/null > "$scratch/stdout" || fail 'Reading pins failed.'
 cp -- "$scratch/pins-oversized.json" "$pins_file"
 HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout" || fail 'Reading oversized pins failed.'
-[[ $(stat -c '%s' -- "$scratch/stdout") == 4194305 ]] || fail 'Pins reads are not bounded to the limit plus one byte.'
+[[ $(tail -n +2 "$scratch/stdout" | wc -c) == 4194305 ]] || fail 'Pins reads are not bounded to the limit plus one byte.'
 rm -f -- "$pins_file"
 mkdir -- "$pins_file"
 expect_failure 1 env HOME="$pin_home" bash "$worker" read-pins
-expect_failure 1 env HOME="$pin_home" bash "$worker" write-pins < "$scratch/pins-first.json"
+expect_failure 4 env HOME="$pin_home" bash "$worker" write-pins "$expected" < "$scratch/pins-first.json"
 [[ -d $pins_file ]] || fail 'A pins write replaced a directory.'
 pin_state_children
-expect_failure 1 env HOME=relative bash "$worker" write-pins < "$scratch/pins-first.json"
+expect_failure 1 env HOME=relative bash "$worker" write-pins absent < "$scratch/pins-first.json"
 expect_failure 1 env HOME="$pin_home" bash "$worker" read-pins extra
+
+# Migration is content-verified in both directions and never overwrites a backup.
+rmdir -- "$pins_file"
+expected=absent
+write_store < "$scratch/pins-first.json"
+old_state=$pin_home/.local/state/omarchy
+old_images=$old_state/clipboard-plus-pins
+old_store=$old_state/clipboard-plus-pins.json
+install -d -m 700 -- "$old_images"
+# The old file is owned by us but has drifted from its original private mode.
+install -m 640 -- "$source" "$old_images/$pin_digest.png"
+cp -- "$pins_file" "$old_store"
+legacy=$(fingerprint "$old_store")
+HOME=$pin_home bash "$worker" read-old-pins > "$scratch/stdout"
+[[ $(head -n1 "$scratch/stdout") == "$legacy 0" ]] || fail 'Wrong legacy fingerprint.'
+tail -n +2 "$scratch/stdout" | cmp -- "$old_store" -
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
+[[ $(head -n1 "$scratch/stdout") == "$expected 1" ]] || fail 'Legacy file was not reported.'
+migrate=(env HOME="$pin_home" bash "$worker" migrate-image)
+retire=(env HOME="$pin_home" bash "$worker" retire-old-store)
+expect_failure 1 "${migrate[@]}" "../$pin_digest.png"
+expect_success "${migrate[@]}" "$pin_digest.gif"
+printf 'wrong bytes' > "$pin_directory/$pin_digest.gif"
+expect_failure 1 "${migrate[@]}" "$pin_digest.gif"
+mv "$old_images" "$old_images.away"
+expect_failure 1 "${migrate[@]}" "$pin_digest.gif"
+mv "$old_images.away" "$old_images"
+rm "$pin_directory/$pin_digest.gif"
+ln -s -- "$source" "$old_images/$pin_digest.gif"
+expect_failure 1 "${migrate[@]}" "$pin_digest.gif"
+rm -- "$old_images/$pin_digest.gif"
+printf 'bad source' > "$old_images/$pin_digest.gif"
+expect_failure 1 "${migrate[@]}" "$pin_digest.gif"
+[[ ! -e $pin_directory/$pin_digest.gif ]] || fail 'Wrong source bytes were published.'
+printf 'different destination' > "$pinned"
+expect_failure 1 "${migrate[@]}" "$pin_digest.png"
+[[ $(< "$pinned") == 'different destination' ]] || fail 'Image migration replaced different bytes.'
+rm -- "$pinned"
+expect_success "${migrate[@]}" "$pin_digest.png"
+cmp -- "$pinned" "$source"
+expect_success "${migrate[@]}" "$pin_digest.png"
+printf 'backup sentinel' > "$old_store.migrated"
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
+[[ $(head -n1 "$scratch/stdout") == "$expected 3" ]] || fail 'Backup collision did not get its own state.'
+expect_failure 1 "${retire[@]}" "$legacy" "$expected"
+[[ $(< "$old_store.migrated") == 'backup sentinel' && -f $old_images/$pin_digest.png ]] || fail 'Existing backup or old image was changed.'
+rm -- "$old_store.migrated"
+expect_failure 4 "${retire[@]}" "$legacy" '1:2:3:4'
+expect_failure 4 "${retire[@]}" '1:2:3:4' "$expected"
+cp -- "$pinned" "$pin_directory/$pin_digest.gif"
+install -m 600 -- "$source" "$old_images/$pin_digest.jpg"
+printf 'different' > "$pin_directory/$pin_digest.jpg"
+# Instrument the real publication syscalls in an isolated worker so TERM can
+# target the worker PID at a reproducible point in each migration operation.
+mkdir "$scratch/interrupt-worker"
+ln -s "$worker" "$scratch/interrupt-worker/ClipboardFiles.sh"
+cat > "$scratch/interrupt-worker/ClipboardStore.py" <<'PYTHON'
+import os
+import signal
+import sys
+
+sys.path.insert(0, os.environ["TEST_PLUGIN_DIR"])
+import ClipboardStore as store
+
+operation = sys.argv[1]
+if operation in ("migrate-image", "pin-image"):
+    owner, method = store.images.os, "link"
+elif operation == "unpin-image":
+    owner, method = store.images.os, "unlink"
+else:
+    owner, method = store, "rename_no_replace"
+publish = getattr(owner, method)
+
+def interrupt_at_publication(*args, **kwargs):
+    if os.environ["TEST_INTERRUPT"] == "before":
+        os.kill(os.getpgrp(), signal.SIGTERM)  # worker PID, not the group
+    result = publish(*args, **kwargs)
+    if os.environ["TEST_INTERRUPT"] == "after":
+        os.kill(os.getpgrp(), signal.SIGTERM)
+    return result
+
+setattr(owner, method, interrupt_at_publication)
+sys.exit(store.main(operation, sys.argv[2:]))
+PYTHON
+interrupt_worker() {
+  local when=$1 status=0
+  shift
+  env HOME="$pin_home" TEST_PLUGIN_DIR="$repository" TEST_INTERRUPT="$when" \
+    bash "$scratch/interrupt-worker/ClipboardFiles.sh" "$@" > "$scratch/stdout" 2> "$scratch/stderr" &
+  wait "$!" 2>> "$scratch/stderr" || status=$?
+  (( status == 143 )) || fail "Expected TERM to stop $1, got $status."
+}
+install -m 600 -- "$source" "$old_images/$pin_digest.jpeg"
+interrupt_worker before migrate-image "$pin_digest.jpeg"
+[[ ! -e $pin_directory/$pin_digest.jpeg ]] || fail 'Cancelled migration published an image.'
+rm "$old_images/$pin_digest.jpeg"
+interrupt_worker before retire-old-store "$legacy" "$expected"
+[[ -f $old_store && ! -e $old_store.migrated ]] || fail 'Cancelled retirement published a backup.'
+interrupt_worker after retire-old-store "$legacy" "$expected"
+[[ ! -e $old_store && -e $old_store.migrated && -e $old_images/$pin_digest.png ]] || fail 'Retirement did not stop just after rename.'
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
+[[ $(head -n1 "$scratch/stdout") == "$expected 2" ]] || fail 'Interrupted cleanup was not reported.'
+expect_success "${retire[@]}" absent "$expected"
+cmp -- "$pins_file" "$old_store.migrated"
+[[ ! -e $old_store && ! -e $old_images/$pin_digest.png && -e $old_images/$pin_digest.gif && -e $old_images/$pin_digest.jpg ]] || fail 'Retirement did not preserve unverified copies.'
+HOME=$pin_home bash "$worker" read-pins > "$scratch/stdout"
+[[ $(head -n1 "$scratch/stdout") == "$expected 0" ]] || fail 'Completed cleanup was requested again.'
+rm -- "$old_images/$pin_digest.gif" "$old_images/$pin_digest.jpg"
+[[ $(fingerprint "$old_store.migrated") == "$legacy" ]] || fail 'Cleanup changed the backup.'
+mv "$old_store.migrated" "$old_store"
+expect_success "${retire[@]}" "$legacy" "$expected"
+[[ ! -e $old_images ]] || fail 'Empty old image directory was left behind.'
+# Ordinary image publication and release are just as cancellable by a TERM sent to
+# the worker PID alone: the helper is exec'd, so it receives the signal itself.
+printf 'cancelled pin' > "$scratch/cancel-source.png"
+cancel_digest=$(sha256sum < "$scratch/cancel-source.png") && cancel_digest=${cancel_digest%% *}
+interrupt_worker before pin-image "$scratch/cancel-source.png" png
+[[ ! -e $pin_directory/$cancel_digest.png ]] || fail 'A cancelled pin published its image.'
+install -m 600 -- "$scratch/cancel-source.png" "$pin_directory/$cancel_digest.png"
+interrupt_worker before unpin-image "$pin_directory/$cancel_digest.png" "$expected"
+[[ -f $pin_directory/$cancel_digest.png ]] || fail 'A cancelled unpin removed its image.'
+HOME=$pin_home bash "$worker" unpin-image "$pin_directory/$cancel_digest.png" "$expected" > "$scratch/stdout" \
+  || fail 'Unpinning the test image failed.'
+[[ $(< "$scratch/stdout") == ok && ! -e $pin_directory/$cancel_digest.png ]] || fail 'Unpin did not report ok and remove its image.'
+HOME=$pin_home bash "$worker" pin-image "$scratch/cancel-source.png" png > "$scratch/stdout" || fail 'Pinning the test image failed.'
+printf 'created\n%s\nok\n' "$pin_directory/$cancel_digest.png" | cmp -- - "$scratch/stdout" || fail 'Wrong pin-image report.'
+HOME=$pin_home bash "$worker" unpin-image "$pin_directory/$cancel_digest.png" "$expected" > /dev/null || fail 'Removing the test image failed.'
 
 # A pins job runs as its own process-group leader, and stop-group (the overlay's
 # watchdog) ends the whole group, but only while a member carries the job's token.
-# Stopped mid-write, the worker's EXIT trap removes its staging file and no child
+# Stopped mid-write, the worker and helper clean up their staging file and no child
 # survives.
 group_members() {
   ps -eo pgid= | awk -v group="$1" '$1 == group' | wc -l
@@ -337,17 +505,17 @@ expect_group_gone() {
 }
 token=0123456789abcdef0123456789abcdef
 other_token=fedcba9876543210fedcba9876543210
-stop_state=$scratch/stop-home/.local/state/omarchy
+stop_state=$scratch/stop-home/.local/share/io.github.idr4n.clipboard-plus
 mkdir -p -- "$stop_state"
 mkfifo -- "$scratch/pins-fifo"
-env HOME="$scratch/stop-home" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins \
+env HOME="$scratch/stop-home" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins absent \
   < "$scratch/pins-fifo" > /dev/null 2>&1 &
 writer=$!
 exec {pins_feed}> "$scratch/pins-fifo"
 printf '{"version": 2, ' >&"$pins_feed"
 staging=()
 for attempt in {1..50}; do
-  staging=("$stop_state"/.clipboard-plus-pins.json.*)
+  staging=("$stop_state"/.saved-items.json.*)
   (( ${#staging[@]} == 1 )) && [[ $(ps -o pgid= -p "$writer" | tr -d ' ') == "$writer" ]] && break
   sleep 0.1
 done
@@ -358,7 +526,7 @@ members=$(group_members "$writer")
 # A wrong token touches nothing.
 bash "$worker" stop-group "$writer" "$other_token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a wrong token.'
 (( $(group_members "$writer") == members )) && kill -0 "$writer" 2> /dev/null || fail 'stop-group signalled a group without its token.'
-staging=("$stop_state"/.clipboard-plus-pins.json.*)
+staging=("$stop_state"/.saved-items.json.*)
 (( ${#staging[@]} == 1 )) || fail 'A wrong-token stop-group disturbed the pins write.'
 bash "$worker" stop-group "$writer" "$token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a TERM-able job.'
 [[ ! -s $scratch/stderr ]] || fail 'stop-group wrote to stderr on a TERM-able job.'
@@ -367,9 +535,27 @@ wait "$writer" || status=$?
 exec {pins_feed}>&-
 (( status != 0 )) || fail 'A stopped pins write reported success.'
 expect_group_gone "$writer" 'A child of the stopped pins write survived.'
-staging=("$stop_state"/.clipboard-plus-pins.json.*)
+staging=("$stop_state"/.saved-items.json.*)
 (( ${#staging[@]} == 0 )) || fail 'A stopped pins write left its staging file.'
-[[ ! -e $stop_state/clipboard-plus-pins.json ]] || fail 'A stopped pins write replaced the pins file.'
+[[ ! -e $stop_state/saved-items.json ]] || fail 'A stopped pins write replaced the pins file.'
+
+# A signal sent only to the worker before it receives the payload cancels publication.
+env HOME="$scratch/stop-home" bash "$worker" write-pins absent \
+  < "$scratch/pins-fifo" > "$scratch/stdout" 2> "$scratch/stderr" &
+writer=$!
+exec {pins_feed}> "$scratch/pins-fifo"
+for attempt in {1..50}; do
+  staging=("$stop_state"/.saved-items.json.*)
+  (( ${#staging[@]} == 1 )) && break
+  sleep 0.1
+done
+(( ${#staging[@]} == 1 )) || fail 'The PID-only cancellation test did not reach staging.'
+kill -TERM "$writer"
+cat "$scratch/pins-first.json" >&"$pins_feed"
+exec {pins_feed}>&-
+if wait "$writer"; then fail 'Worker ignored TERM and reported success.'; fi
+staging=("$stop_state"/.saved-items.json.*)
+[[ ! -e $stop_state/saved-items.json && ${#staging[@]} == 0 ]] || fail 'Worker-only TERM allowed publication or leaked a stage.'
 
 # A child that ignores TERM is killed with the whole group after the grace period;
 # the staging file it strands is swept by the next write once it is stale.
@@ -382,7 +568,7 @@ STUBBORN
 chmod 700 -- "$scratch/stubborn-bin/jq"
 # Started outside this script's job table, so the expected SIGKILL is not announced;
 # stop-group itself waits until the whole group is gone.
-writer=$(env HOME="$scratch/stop-home" PATH="$scratch/stubborn-bin:$PATH" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins \
+writer=$(env HOME="$scratch/stop-home" PATH="$scratch/stubborn-bin:$PATH" CLIPBOARD_PLUS_JOB_TOKEN="$token" bash "$worker" write-pins absent \
   < "$scratch/pins-first.json" > /dev/null 2>&1 & printf '%s' "$!")
 for attempt in {1..50}; do
   pgrep -g "$writer" -x sleep > /dev/null && break
@@ -392,16 +578,16 @@ pgrep -g "$writer" -x sleep > /dev/null || fail 'The stubborn pins write did not
 bash "$worker" stop-group "$writer" "$token" > /dev/null 2> "$scratch/stderr" || fail 'stop-group failed on a stubborn job.'
 [[ ! -s $scratch/stderr ]] || fail 'stop-group wrote to stderr on a stubborn job.'
 expect_group_gone "$writer" 'A TERM-ignoring child survived stop-group.'
-staging=("$stop_state"/.clipboard-plus-pins.json.*)
+staging=("$stop_state"/.saved-items.json.*)
 (( ${#staging[@]} == 1 )) || fail 'A killed pins write unexpectedly left no staging file to sweep.'
-fresh_staging=$stop_state/.clipboard-plus-pins.json.FRESHFRESH
+fresh_staging=$stop_state/.saved-items.json.FRESHFRESH
 : > "$fresh_staging"
 touch -d '-5 minutes' -- "${staging[0]}"
-env HOME="$scratch/stop-home" bash "$worker" write-pins < "$scratch/pins-first.json" > "$scratch/stdout" 2> "$scratch/stderr" \
+env HOME="$scratch/stop-home" bash "$worker" write-pins absent < "$scratch/pins-first.json" > "$scratch/stdout" 2> "$scratch/stderr" \
   || fail 'A pins write after a killed one failed.'
 [[ ! -e ${staging[0]} ]] || fail 'A stale staging file was not swept.'
 [[ -e $fresh_staging ]] || fail 'A fresh staging file (a concurrent writer) was swept.'
-cmp -- "$scratch/pins-first.json" "$stop_state/clipboard-plus-pins.json" || fail 'The pins write after a sweep is wrong.'
+cmp -- "$scratch/pins-first.json" "$stop_state/saved-items.json" || fail 'The pins write after a sweep is wrong.'
 
 # A reused process group number: an unrelated group with the same number and no
 # token, another token, or the token only inside another variable's value (after

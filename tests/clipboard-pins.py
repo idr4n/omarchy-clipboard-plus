@@ -87,7 +87,8 @@ try:
     source = new_source("baseline")
     _, directory = new_state("baseline")
     before = descriptors()
-    published = helper.pin(directory, source, "png")
+    published, created = helper.pin(directory, source, "png")
+    require(created, "A new copy was reported as reused.")
     require(descriptors() == before, "A successful pin leaked a descriptor.")
     require(published == os.path.join(directory, NAME), "The copy is not named by its content.")
     require(os.listdir(directory) == [NAME], "Pinning left an extra name behind.")
@@ -96,7 +97,7 @@ try:
     require(stat.S_IMODE(os.stat(directory).st_mode) == 0o700, "The pinned-image directory is not private.")
 
     # Pinning the same bytes again reuses this user's private copy.
-    require(helper.pin(directory, source, "png") == published, "An identical private copy was not reused.")
+    require(helper.pin(directory, source, "png") == (published, False), "An identical private copy was not reused.")
     require(os.listdir(directory) == [NAME], "Re-pinning created another file.")
 
     # Conflicts: a name already used by anything else is refused and left untouched.
@@ -222,7 +223,7 @@ try:
     # Unpinning removes only content-named regular files directly inside the directory.
     source = new_source("unpin")
     _, directory = new_state("unpin")
-    published = helper.pin(directory, source, "png")
+    published, _ = helper.pin(directory, source, "png")
     for rejected in (os.path.join(directory, "notes.txt"), os.path.join(SCRATCH, NAME),
                      os.path.join(directory, "sub", NAME), directory + "/../" + NAME):
         refuse(helper.unpin, directory, rejected)

@@ -2224,4 +2224,151 @@ for (const hasLists of [true, false]) {
   assert.equal(history.footerHints(hasLists, 5), hints.slice(2).join(" · "));
 }
 
+// Merge candidates can come from independently edited version-2 stores. Every
+// reference uses the winning item id, even across item/list id collisions.
+{
+  const text = (id, value, name = "") => ({ id, entry: { type: "text", text: value }, name, savedAt: "t" });
+  const list = (id, name, items) => ({ id, name, items, createdAt: "base" });
+  const base = {
+    items: [text("ia", "alpha"), text("ib", "beta", "keep")],
+    pinned: ["ib"],
+    lists: [list("la", "Work", ["ia"]), list("lb", "Other", ["ib"])],
+  };
+  const other = {
+    items: [text("ix", "alpha", "from remote"), text("ia", "new"), text("iy", "beta", "discard"), text("la", "last")],
+    pinned: ["ix", "iy", "ia"],
+    lists: [list("lb", "Renamed", ["ix", "la"]), list("lz", "wOrK", ["ia", "ix"]), list("ib", "Inbox", ["iy", "la"])],
+  };
+  const originals = structuredClone([base, other]);
+  const merged = history.mergeStores(base, other);
+  assert.equal(merged.status, "ok");
+  const store = merged.store;
+  const [alpha, beta, fresh, last] = store.items;
+  assert.deepEqual(store.items.map(i => i.entry.text), ["alpha", "beta", "new", "last"]);
+  assert.deepEqual([alpha.name, beta.name], ["from remote", "keep"]);
+  assert.deepEqual(store.pinned, ["ib", "ia", fresh.id]);
+  assert.deepEqual(store.lists.map(l => l.name), ["Work", "Other", "Inbox"]);
+  assert.deepEqual(store.lists.map(l => l.items), [["ia", fresh.id], ["ib", "ia", last.id], ["ib", last.id]]);
+  assert.equal(new Set(store.items.concat(store.lists).map(record => record.id)).size, 7);
+  assert.equal(history.serializeStore(store).status, "ok");
+  assert.deepEqual(history.mergeStores(store, other), { status: "noop", store });
+  assert.equal(history.mergeStores(store, base).status, "noop");
+  assert.deepEqual([base, other], originals);
+  const byIdFirst = history.mergeStores(base, {
+    items: [text("ix", "alpha")], pinned: [], lists: [list("lb", "Work", ["ix"])],
+  });
+  assert.deepEqual(byIdFirst.store.lists.map(l => l.items), [["ia"], ["ib", "ia"]]);
+  for (const name of ["Work", "a".repeat(37) + "😀x"]) {
+    const prefix = name === "Work" ? name : "a".repeat(37);
+    const left = {items: [text("ia", "alpha")], pinned: [], lists: [
+      list("la", name, ["ia"]), list("lc", prefix + " 2", []),
+    ]};
+    const archive = list("la", "Archive", ["ic"]);
+    const work = list("lb", name, ["ib"]);
+    for (const lists of [[archive, work], [work, archive]]) {
+      const right = {items: [text("ib", "beta"), text("ic", "gamma")], pinned: [], lists};
+      const merged = history.mergeStores(left, right);
+      assert.equal(merged.status, "ok");
+      assert.deepEqual(merged.store.lists, [
+        list("la", name, ["ia", "ic"]), list("lc", prefix + " 2", []), list("lb", prefix + " 3", ["ib"]),
+      ]);
+      assert.equal(history.mergeStores(merged.store, right).status, "noop");
+    }
+    left.lists.pop();
+    const result = history.mergeStores(left, {items: [text("ib", "beta"), text("ic", "gamma")], pinned: [], lists: [work, archive]});
+    assert.deepEqual(result.store.lists, [list("la", name, ["ia", "ic"]), list("lb", prefix + " 2", ["ib"])]);
+  }
+  const unique = history.mergeStores(base, { items: [text("iz", "z")], pinned: ["iz"], lists: [list("lc", "Z", [])] });
+  assert.equal(unique.store.items.at(-1).id, "iz");
+  assert.equal(unique.store.lists.at(-1).id, "lc");
+
+  function expectLimit(left, right, status) {
+    const before = structuredClone(left);
+    assert.deepEqual(history.mergeStores(left, right), { status, store: before });
+    assert.deepEqual(left, before);
+  }
+  function batch(count, key, asPins) {
+    const items = Array.from({length: count}, (_, i) => text(key + i, key + i));
+    const ids = items.map(i => i.id);
+    const lists = [];
+    if (!asPins) {
+      for (let i = 0; i < ids.length; i += history.maxListItems)
+        lists.push(list("list" + i, "List " + i, ids.slice(i, i + history.maxListItems)));
+    }
+    return { items, pinned: asPins ? ids : [], lists };
+  }
+  expectLimit(batch(history.maxPins, "a", true), batch(1, "b", true), "pins-full");
+  expectLimit(batch(history.maxListItems, "a", false), batch(1, "b", false), "list-full");
+  expectLimit(batch(history.maxSavedItems, "a", false), batch(1, "b", true), "items-full");
+  const emptyLists = { items: [], pinned: [], lists: Array.from({length: history.maxLists}, (_, i) => list("l" + i, "L" + i, [])) };
+  expectLimit(emptyLists, { items: [], pinned: [], lists: [list("la", "extra", [])] }, "lists-full");
+  const long = (key, count, char) => {
+    const s = batch(count, key, true);
+    for (const i of s.items) i.entry.text = i.id + char.repeat(history.maxEntryTextLength - i.id.length);
+    return s;
+  };
+  expectLimit(long("a", 3, "x"), long("b", 2, "x"), "aggregate-text-limit");
+  expectLimit(long("a", 1, "界"), long("b", 1, "界"), "file-size-limit");
+}
+
+{
+  const name = "a".repeat(64) + ".png";
+  const image = (id, path) => ({ id, entry: { type: "image", path, mime: "image/png" }, savedAt: "t", sourcePath: "/stock/image" });
+  const items = [image("ix", "/old/" + name), image("iy", "/old/sub/" + name),
+    image("iz", "/old2/" + name), image("iw", "/old/other.png"), image("iv", "/old/" + name + ".tmp"),
+    { id: "it", entry: { type: "text", text: "/old/" + name }, savedAt: "t" }];
+  const original = { items, pinned: items.map(i => i.id), lists: [] };
+  const moved = history.rerootImagePaths(original, "/old", "/new");
+  assert.equal(moved.items[0].entry.path, "/new/" + name);
+  assert.equal(moved.items[0].sourcePath, "/stock/image");
+  assert.deepEqual(moved.items.slice(1), items.slice(1));
+  assert.equal(items[0].entry.path, "/old/" + name);
+  const single = i => ({ items: [i], lists: [], pinned: [i.id] });
+  assert.equal(history.mergeStores(single(moved.items[0]), single(image("ib", "/remote/" + name))).status, "noop");
+  const jpg = single(image("ia", "/new/" + "a".repeat(64) + ".jpg"));
+  const jpeg = image("ib", "/remote/" + "a".repeat(64) + ".jpeg");
+  jpeg.sourcePath = "/stock/another";
+  assert.deepEqual(history.mergeStores(jpg, single(jpeg)), {status: "noop", store: jpg});
+  assert.deepEqual(history.rerootImagePaths(original, "/old/", "/new/"), moved);
+  const first = image("ic", "/new/" + name);
+  first.sourcePath = "/stock/first";
+  const second = image("id", "/new/" + "b".repeat(64) + ".png");
+  second.sourcePath = "/stock/second";
+  for (const sourcePath of [first.sourcePath, first.entry.path]) {
+    const result = history.mergeStores(single(first), single({...second, sourcePath}));
+    assert.equal(result.status, "ok");
+    assert.deepEqual(result.store.pinned, [first.id, second.id]);
+    assert.equal(result.store.items[1].sourcePath, undefined);
+    // A history path shared by two different images is cleared from both; an alias
+    // that only collides with the other item's own path stays on its owner.
+    assert.equal(result.store.items[0].sourcePath, sourcePath === first.sourcePath ? undefined : first.sourcePath);
+    assert.equal(first.sourcePath, "/stock/first");
+  }
+  {
+    // Deleting the base pin must not take the incoming image's history copy with it.
+    const merged = history.mergeStores(single(first), single({...second, sourcePath: first.sourcePath})).store;
+    const incomingHistory = { type: "image", path: first.sourcePath, mime: "image/png" };
+    assert.equal(history.findSavedItem(merged, incomingHistory), "");
+  }
+  const oldFirst = image("ic", "/old/" + name);
+  const aliased = {items: [oldFirst, {...second, sourcePath: first.entry.path}], pinned: ["ic", "id"], lists: []};
+  assert.equal(history.serializeStore(aliased).status, "ok");
+  const relocated = history.rerootImagePaths(aliased, "/old", "/new");
+  assert.equal(history.mergeStores(history.emptyStore(), relocated).status, "ok");
+  assert.equal(relocated.items[1].sourcePath, undefined);
+  assert.equal(aliased.items[1].sourcePath, first.entry.path);
+  const reverseAlias = history.mergeStores(single({...first, sourcePath: second.entry.path}), single(second));
+  assert.equal(reverseAlias.status, "ok");
+  assert.equal(reverseAlias.store.items[0].sourcePath, undefined);
+  const bridge = { ...first, id: "ie", sourcePath: second.sourcePath };
+  const separate = {items: [first, second], pinned: ["ic", "id"], lists: []};
+  for (const [base, other] of [[separate, single(bridge)], [single(bridge), separate]]) {
+    const result = history.mergeStores(base, other);
+    assert.equal(result.status, base === separate ? "noop" : "ok");
+    assert.deepEqual(result.store.items.map(i => i.entry.path), [first.entry.path, second.entry.path]);
+    assert.equal(history.mergeStores(result.store, other).status, "noop");
+    if (base !== separate) assert.equal(result.store.items[1].sourcePath, undefined);
+  }
+}
+
 console.log("clipboard history model: ok");

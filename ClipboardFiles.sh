@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# This worker owns only its private editor duplicate, a pins-file staging file, and
+# This worker and its store helper own their editor duplicate, saved-item stage, and
 # an opened pinned text's file until its editor launcher accepts it; a saved copy is staged in an anonymous inode that
 # needs no cleanup. In particular, an interrupted wait is not evidence that Omasnap
 # has stopped using its image.
@@ -138,7 +138,7 @@ process_group() {
 # killing only this shell and orphaning them. setsid execs in place when its caller
 # is not a group leader, so the process ID the overlay holds stays the same.
 case ${1-} in
-  pin-image|unpin-image|write-pins)
+  pin-image|unpin-image|write-pins|migrate-image|retire-old-store)
     if [[ $(process_group) != "$$" ]]; then
       [[ -z ${CLIPBOARD_PLUS_OWN_GROUP-} ]] || fail 'Unable to start the worker in its own process group.'
       command -v setsid > /dev/null 2>&1 || fail 'setsid is unavailable.' 127
@@ -153,12 +153,10 @@ trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 trap finish EXIT
 
-# Clipboard Plus's own state lives next to the stock history. The locations are
-# fixed here, never taken from arguments, so these operations cannot be pointed
-# at another file.
-state_directory=${HOME-}/.local/state/omarchy
-pins_file=$state_directory/clipboard-plus-pins.json
-pins_images=$state_directory/clipboard-plus-pins
+# The helper derives the store locations from HOME; no operation accepts a
+# store directory or filename from a caller.
+pins_images=${HOME-}/.local/share/io.github.idr4n.clipboard-plus/images
+fingerprint_pattern='^[0-9]+:[0-9]+:[0-9]+:-?[0-9]+$'
 max_pins_bytes=4194304
 image_suffix='png|jpg|jpeg|webp|gif|bmp|tif|tiff'
 
@@ -167,16 +165,23 @@ case ${1-} in
   copy) (( $# == 3 )) || fail 'Expected copy SOURCE DESTINATION.' ;;
   edit) (( $# == 3 )) || fail 'Expected edit SOURCE SUFFIX.' ;;
   pin-image) (( $# == 3 )) || fail 'Expected pin-image SOURCE SUFFIX.' ;;
-  unpin-image) (( $# == 2 )) || fail 'Expected unpin-image PATH.' ;;
-  read-pins) (( $# == 1 )) || fail 'Expected read-pins.' ;;
+  unpin-image)
+    (( $# == 3 )) && [[ $3 == absent || $3 =~ $fingerprint_pattern ]] || fail 'Expected unpin-image PATH FINGERPRINT.' ;;
+  read-pins|read-old-pins) (( $# == 1 )) || fail 'Unexpected read argument.' ;;
   paste-text) (( $# == 2 )) || fail 'Expected paste-text copy|paste.' ;;
   open-text) (( $# == 1 )) || fail 'Expected open-text.' ;;
-  write-pins) (( $# == 1 )) || fail 'Expected write-pins.' ;;
+  write-pins)
+    (( $# == 2 )) && [[ $2 == absent || $2 =~ $fingerprint_pattern ]] || fail 'Expected write-pins FINGERPRINT.' ;;
+  migrate-image)
+    (( $# == 2 )) && [[ $2 =~ ^[0-9a-f]{64}\.($image_suffix)$ ]] || fail 'Expected migrate-image NAME.' ;;
+  retire-old-store)
+    (( $# == 3 )) && [[ ( $2 == absent || $2 =~ $fingerprint_pattern ) && $3 =~ $fingerprint_pattern ]] \
+      || fail 'Expected retire-old-store OLD_FINGERPRINT NEW_FINGERPRINT.' ;;
   stop-group) (( $# == 3 )) || fail 'Expected stop-group PID TOKEN.' ;;
   *) fail 'Unknown file operation.' ;;
 esac
 case $1 in
-  pin-image|unpin-image|read-pins|write-pins|open-text)
+  pin-image|unpin-image|read-pins|read-old-pins|migrate-image|retire-old-store|write-pins|open-text)
     [[ ${HOME-} == /* ]] || fail 'HOME must be an absolute path.' ;;
 esac
 
@@ -186,7 +191,7 @@ case $1 in
     # in its environment (CLIPBOARD_PLUS_JOB_TOKEN). The group is signalled only
     # while one of its members verifiably carries that exact token, so a reused
     # process group number, or any other group, is never touched. TERM first so the
-    # worker's EXIT trap removes its staging file, KILL after a grace period, and
+    # store helper cleans up its staging file, KILL after a grace period, and
     # return once no member with the token remains, so the overlay's re-read cannot
     # race an orphaned child (a late mv, or an unpin of a re-pinned image).
     trap - EXIT
@@ -282,40 +287,11 @@ case $1 in
     staging_file=
     exit 0
     ;;
-  read-pins)
-    # Bounded read: one byte over the limit lets the caller refuse an oversized
-    # file without parsing it. Status 3 means there is no pins file yet (no pins,
-    # writable); an existing empty file is read as it is and refused by the caller.
-    trap - EXIT
-    if [[ ! -e $pins_file && ! -L $pins_file ]]; then
-      exit 3
-    fi
-    exec head -c "$((max_pins_bytes + 1))" -- "$pins_file"
-    ;;
-  write-pins)
-    # The complete version-2 store arrives on stdin and replaces the pins file
-    # atomically: a private staging file in the same directory is checked, then
-    # renamed over it.
-    mkdir -p -- "$state_directory" || fail 'Unable to create the state directory.'
-    # A write killed outright cannot remove its staging file. Sweep this user's
-    # stale ones; a minute's age spares a concurrent writer's file.
-    find "$state_directory" -maxdepth 1 -type f -user "$UID" -name '.clipboard-plus-pins.json.??????????' \
-      -mmin +1 -delete 2>/dev/null || :
-    staging_file=$(mktemp -- "$state_directory/.clipboard-plus-pins.json.XXXXXXXXXX") || fail 'Unable to stage pinned entries.'
-    head -c "$((max_pins_bytes + 1))" > "$staging_file" || fail 'Unable to receive pinned entries.'
-    size=$(stat -c '%s' -- "$staging_file") || fail 'Unable to stage pinned entries.'
-    (( size > 0 )) || fail 'Received no pinned entries.'
-    (( size <= max_pins_bytes )) || fail 'Pinned entries exceed the 4 MiB limit.'
-    # A truncated transfer or older format cannot pass: the document must be a
-    # complete version-2 store with items, pinned, and lists arrays.
-    jq -e 'type == "object" and .version == 2 and (.items | type == "array") and (.pinned | type == "array") and (.lists | type == "array")' -- "$staging_file" > /dev/null 2>&1 \
-      || fail 'Received pinned entries are not a complete pins document.'
-    sync -- "$staging_file" || fail 'Unable to flush pinned entries.'
+  read-pins|read-old-pins|write-pins|migrate-image|retire-old-store)
+    locate_helper ClipboardStore.py
+    trap - EXIT HUP INT TERM
     abort_if_interrupted
-    mv -f -T -- "$staging_file" "$pins_file" || fail 'Unable to replace the pinned entries file.'
-    staging_file=
-    sync -- "$state_directory" || fail 'Unable to flush the pins directory.'
-    exit 0
+    exec "$interpreter" -I -S -B "$helper" "$@"
     ;;
   unpin-image)
     # Only a content-named file directly inside the pinned-image directory can be
@@ -324,9 +300,12 @@ case $1 in
     name=${target##*/}
     [[ ${target%/*} == "$pins_images" && $name =~ ^[0-9a-f]{64}\.($image_suffix)$ ]] \
       || fail 'Refusing to remove a file outside the pinned-image directory.'
-    locate_helper ClipboardPins.py
-    run_helper 'Unable to remove the pinned image safely.' unpin "$pins_images" "$target"
-    exit 0
+    locate_helper ClipboardStore.py
+    # Exec, like the store operations above: a TERM sent to this worker's PID then
+    # reaches the helper itself before it unlinks, and the helper prints the final ok.
+    trap - EXIT HUP INT TERM
+    abort_if_interrupted
+    exec "$interpreter" -I -S -B "$helper" "$@"
     ;;
 esac
 
@@ -359,11 +338,15 @@ case $1 in
     ;;
   pin-image)
     [[ $3 =~ ^($image_suffix)$ ]] || fail 'Unsupported image suffix.'
-    locate_helper ClipboardPins.py
+    locate_helper ClipboardStore.py
     # The helper holds the source and the private pinned-image directory by
     # descriptor, stages in an anonymous inode, names it by the SHA-256 of the staged
-    # bytes, and publishes it with linkat. It prints the published path.
-    run_helper 'Unable to pin the image safely.' pin "$pins_images" "$source" "$3"
+    # bytes, and publishes it with linkat. It prints created|reused, the published
+    # path, and the final ok. Exec, so a TERM sent to this worker's PID reaches the
+    # helper itself before it links.
+    trap - EXIT HUP INT TERM
+    abort_if_interrupted
+    exec "$interpreter" -I -S -B "$helper" "$@"
     ;;
   edit)
     case $3 in

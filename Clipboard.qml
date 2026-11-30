@@ -46,7 +46,11 @@ Item {
   property bool historyReadTimedOut: false
 
   // Pins and lists share Clipboard Plus's saved-item file; ClipboardFiles.sh owns its location.
-  property string pinsImageDirectory: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-plus-pins"
+  readonly property string pinsImageDirectory: Quickshell.env("HOME") + "/.local/share/io.github.idr4n.clipboard-plus/images"
+  readonly property string oldPinsImageDirectory: Quickshell.env("HOME") + "/.local/state/omarchy/clipboard-plus-pins"
+  property string pinsFingerprint: ""
+  property var pinsFileReadCallback: null
+  readonly property string savedItemsChanged: "Saved items changed on another machine and were reloaded; try again"
   property var store: ClipboardHistory.emptyStore()
   readonly property var pins: ClipboardHistory.storePins(root.store)
   readonly property bool hasLists: root.store.lists.length > 0
@@ -74,8 +78,17 @@ Item {
   property string pinsStatus: "loading"
   property string pinsError: ""
   property bool pinsBusy: false
+  property bool pinsReadPending: false
   property bool pinsReadInFlight: false
+  onPinsBusyChanged: if (!pinsBusy && pinsReadPending) Qt.callLater(root.resumePinsRead)
   property bool pinsReadTimedOut: false
+  property bool pinsReadCompleting: false
+  // Each full read diagnoses the old store afresh, so a later success clears an
+  // earlier "could not be moved" message (recovery reads skip migration and keep it).
+  property bool pinsReadFull: false
+  property string migrationError: ""
+  property string pendingMigrationError: ""
+  property var pendingPinsReadCallbacks: []
   property var pinsReadCallbacks: []
   property var pendingImageReleases: []
   // The pin-action message currently shown in historyError, so it can be cleared
@@ -2782,43 +2795,186 @@ Item {
     return prefix + (detail ? ": " + detail : " (exit " + exitCode + ")")
   }
 
-  // Pins are read when the overlay opens. A pins update already in flight is the
-  // newer state, so it is not replaced by a read.
-  // AFTERREAD, if given, runs once the read finishes, with whether it succeeded.
-  function startPinsRead(afterRead, keepListPickerGeneration) {
+  // An open or explicit reload during a saved-item job reads after the chain
+  // finishes (an image publication may immediately submit a guarded write).
+  function resumePinsRead() {
+    if (root.pinsReadPending && !root.pinsBusy && !root.pinsReadInFlight && !root.pinsReadCompleting)
+      root.startPinsRead()
+  }
+
+  // AFTERREAD, if given, belongs to this request's read, including a deferred read.
+  function startPinsRead(afterRead, keepListPickerGeneration, recovery) {
     if (keepListPickerGeneration === undefined) root.pendingListOrder = null
-    root.pinsReadPickerGeneration = keepListPickerGeneration === undefined ? -1 : keepListPickerGeneration
-    if (afterRead) {
-      if (root.pinsBusy) {
-        afterRead(false)
-        return
-      }
-      root.pinsReadCallbacks = root.pinsReadCallbacks.concat([afterRead])
+    if (root.pinsBusy || root.pinsReadInFlight || root.pinsReadCompleting) {
+      root.pinsReadPending = true
+      if (afterRead) root.pendingPinsReadCallbacks = root.pendingPinsReadCallbacks.concat([afterRead])
+      return
     }
-    if (root.pinsReadInFlight || root.pinsBusy) return
+    root.pinsReadPickerGeneration = keepListPickerGeneration === undefined ? -1 : keepListPickerGeneration
+    if (!recovery) {
+      root.pinsReadPending = false
+      root.pinsReadCallbacks = root.pendingPinsReadCallbacks
+      root.pendingPinsReadCallbacks = []
+    }
+    if (afterRead) root.pinsReadCallbacks = root.pinsReadCallbacks.concat([afterRead])
     root.pinsReadInFlight = true
+    root.pinsReadFull = !recovery
+    root.pendingMigrationError = ""
+    root.readPinsFile("read-pins", function(result) {
+      if (!recovery && result.status === "ok" && result.hasOld) root.migrateOldStore(result)
+      else if (!recovery && result.status === "ok" && result.cleanupOld && result.fingerprint !== "absent")
+        root.retireOldStore("absent", result)
+      else {
+        if (!recovery && result.status === "ok" && result.backupExists)
+          root.pendingMigrationError = "A migrated backup already exists; the old file was left in place"
+        root.completePinsRead(result)
+      }
+    })
+  }
+
+  // One bounded collector for both stores and the post-migration readback.
+  // pinsReadInFlight covers the entire sequence, including image publication.
+  function readPinsFile(operation, callback) {
+    root.pinsFileReadCallback = callback
     root.pinsReadTimedOut = false
-    pinsReadProcess.command = ["/usr/bin/env", "bash", root.filesHelper(), "read-pins"]
+    pinsReadProcess.command = ["/usr/bin/env", "bash", root.filesHelper(), operation]
     pinsReadProcess.running = true
     pinsReadWatchdog.restart()
   }
 
   function finishPinsRead(exitCode) {
-    if (!root.pinsReadInFlight) return
+    var callback = root.pinsFileReadCallback
+    if (!callback) return
+    root.pinsFileReadCallback = null
     pinsReadWatchdog.stop()
-    root.pinsReadInFlight = false
-    var result
-    // Status 3 with no output: there is no pins file yet, so the store is empty.
-    if (!root.pinsReadTimedOut && exitCode === 3 && pinsReadOutput.data.byteLength === 0)
-      result = { status: "ok", store: ClipboardHistory.emptyStore() }
-    else if (root.pinsReadTimedOut || exitCode !== 0)
-      result = { status: "unreadable", store: ClipboardHistory.emptyStore() }
-    else if (pinsReadOutput.data.byteLength > ClipboardHistory.maxPinsFileBytes)
-      result = { status: "oversized", store: ClipboardHistory.emptyStore() }
-    else result = ClipboardHistory.parseStore(pinsReadOutput.text)
+    var result = { status: "unreadable", store: ClipboardHistory.emptyStore() }
+    if (!root.pinsReadTimedOut && (exitCode === 0 || exitCode === 3)) {
+      var output = pinsReadOutput.text
+      var header = /^(absent|[0-9]+:[0-9]+:[0-9]+:-?[0-9]+) ([0123])\n/.exec(output)
+      if (header) {
+        var bytes = pinsReadOutput.data.byteLength - header[0].length
+        if (exitCode === 3 && header[1] === "absent" && bytes === 0) result.status = "ok"
+        else if (exitCode === 0 && header[1] !== "absent") {
+          if (bytes > ClipboardHistory.maxPinsFileBytes) result.status = "oversized"
+          else result = ClipboardHistory.parseStore(output.slice(header[0].length).replace(/^\uFEFF/, ""))
+        }
+        result.fingerprint = header[1]
+        result.hasOld = header[2] === "1"
+        result.cleanupOld = header[2] === "2"
+        result.backupExists = header[2] === "3"
+      }
+    }
+    // Let this Process finish its exit notification before reusing the collector.
+    Qt.callLater(function() { callback(result) })
+  }
+
+  function migrationProblem(base, detail) {
+    root.pendingMigrationError = "Old saved items could not be moved (" + detail + "); they were left in place"
+    root.completePinsRead(base)
+  }
+
+  function migrateOldStore(base) {
+    root.readPinsFile("read-old-pins", function(old) {
+      if (old.status !== "ok") {
+        root.migrationProblem(base, "file is " + old.status)
+        return
+      }
+      if (old.fingerprint === "absent") {
+        root.completePinsRead(base)
+        return
+      }
+      root.mergeOldStore(base, old.store, old.fingerprint)
+    })
+  }
+
+  function mergeOldStore(base, oldStore, oldFingerprint) {
+    // A manually relocated v1/v2 store can still reference old private copies.
+    // Move those too before retiring that directory.
+    var movedBase = ClipboardHistory.rerootImagePaths(base.store, root.oldPinsImageDirectory, root.pinsImageDirectory)
+    var moved = ClipboardHistory.rerootImagePaths(oldStore, root.oldPinsImageDirectory, root.pinsImageDirectory)
+    var merge = ClipboardHistory.mergeStores(movedBase, moved)
+    if (merge.status !== "ok" && merge.status !== "noop") {
+      var limits = { "pins-full": "pin limit", "items-full": "saved item limit", "lists-full": "list count limit",
+        "list-full": "items per list limit", "file-size-limit": "4 MiB file limit",
+        "aggregate-text-limit": "aggregate text limit" }
+      root.migrationProblem(base, limits[merge.status] || "invalid merged store")
+      return
+    }
+    var names = []
+    var seen = Object.create(null)
+    merge.store.items.forEach(function(item) {
+      var name = item.entry.type === "image" && ClipboardHistory.privateImageName(item.entry.path, root.pinsImageDirectory)
+      if (name && !seen[name]) {
+        names.push(name)
+        seen[name] = true
+      }
+    })
+    var needsWrite = merge.status === "ok" || movedBase !== base.store || base.fingerprint === "absent"
+    function copyNext(index) {
+      if (index === names.length) {
+        root.commitMigration(base, merge.store, needsWrite, oldFingerprint)
+        return
+      }
+      root.runWorkerJob("migrate-image", [names[index]], "", function(code, output, errors) {
+        if (code !== 0 || output !== "ok\n")
+          root.migrationProblem(base, root.jobError("image copy failed", code, errors))
+        else copyNext(index + 1)
+      }, root.pinImageTimeout)
+    }
+    copyNext(0)
+  }
+
+  function commitMigration(base, mergedStore, needsWrite, oldFingerprint) {
+    function verify(expected, failure) {
+      root.readPinsFile("read-pins", function(current) {
+        if (current.status !== "ok" || failure || current.fingerprint !== expected) {
+          root.reportPinError(current.status === "ok" ? (failure || root.savedItemsChanged) : root.pinsStatusMessage(current.status),
+            current.status !== "ok")
+          root.completePinsRead(current)
+          return
+        }
+        root.retireOldStore(oldFingerprint, current)
+      })
+    }
+    if (!needsWrite) {
+      verify(base.fingerprint, "")
+      return
+    }
+    var serialized = ClipboardHistory.serializeStore(mergedStore)
+    if (serialized.status !== "ok") {
+      root.migrationProblem(base, "saved item size limit")
+      return
+    }
+    root.writeStoreFile(base.fingerprint, serialized.text, function(token, failure) { verify(token, failure) })
+  }
+
+  function retireOldStore(oldFingerprint, current) {
+    root.runWorkerJob("retire-old-store", [oldFingerprint, current.fingerprint], "", function(code, output, errors) {
+      if (code === 4) {
+        root.readPinsFile("read-pins", function(result) {
+          root.reportPinError(result.status === "ok" ? root.savedItemsChanged : root.pinsStatusMessage(result.status),
+            result.status !== "ok")
+          root.completePinsRead(result)
+        })
+        return
+      }
+      if (code !== 0 || output !== "ok\n")
+        root.pendingMigrationError = root.jobError("Could not retire old saved items", code, errors)
+      root.completePinsRead(current)
+    }, root.pinImageTimeout)
+  }
+
+  function completePinsRead(result) {
+    root.pinsFingerprint = result.status === "ok" ? result.fingerprint : ""
     root.pinsStatus = result.status
     root.pinsError = result.status === "ok" ? "" : root.pinsStatusMessage(result.status)
     if (result.status === "ok") root.clearPinActionError(true)
+    if (root.pinsReadFull) {
+      if (root.migrationError && root.pinActionError === root.migrationError) root.clearPinActionError()
+      root.migrationError = root.pendingMigrationError
+      root.pendingMigrationError = ""
+      if (root.migrationError) root.reportPinError(root.migrationError)
+    }
     // A recovery read keeps the list card, or the confirmation that returns to one,
     // even when the user has since moved between them (Escape back to All lists).
     var keepGeneration = root.pinsReadPickerGeneration
@@ -2826,9 +2982,16 @@ Item {
         && (root.listPickerOpen ? root.listPickerMode !== "save" : !!root.listPickerReturn))
       keepGeneration = root.listPickerGeneration
     root.setStore(result.store, keepGeneration)
+    root.pinsReadCompleting = true
+    root.pinsReadInFlight = false
     var callbacks = root.pinsReadCallbacks
     root.pinsReadCallbacks = []
-    for (var i = 0; i < callbacks.length; i++) callbacks[i](result.status === "ok")
+    try {
+      for (var i = 0; i < callbacks.length; i++) callbacks[i](result.status === "ok")
+    } finally {
+      root.pinsReadCompleting = false
+      root.resumePinsRead()
+    }
   }
 
   // Rebuild only after the assignment has completed, so every binding derived from
@@ -2917,6 +3080,7 @@ Item {
   // timed out; the callback still runs exactly once.
   function runWorkerJob(operation, operands, input, callback, timeout) {
     var groupJob = operation === "write-pins" || operation === "pin-image" || operation === "unpin-image"
+      || operation === "migrate-image" || operation === "retire-old-store"
     var token = groupJob ? root.jobToken() : ""
     var properties = {
       phase: operation,
@@ -2946,6 +3110,15 @@ Item {
     return token.slice(0, 32)
   }
 
+  function writeStoreFile(expected, text, callback, errorPrefix) {
+    root.runWorkerJob("write-pins", [expected], text, function(code, output, errors) {
+      var match = /^([0-9]+:[0-9]+:[0-9]+:-?[0-9]+)\nok\n$/.exec(output)
+      if (code === 0 && match) callback(match[1], "")
+      else if (code === 4) callback("", "", true)
+      else callback("", root.jobError(errorPrefix || "Could not save pinned entries", code, errors))
+    }, root.pinsJobTimeout)
+  }
+
   function writePins(nextStore, onSuccess, onFailure, options) {
     if (root.pinsActionBlocked()) {
       if (onFailure) onFailure()
@@ -2967,24 +3140,28 @@ Item {
     }
     root.pinsBusy = true
     root.listOrderWriting = opts.listOrder === true
-    root.runWorkerJob("write-pins", [], serialized.text, function(exitCode, output, errors) {
+    root.writeStoreFile(root.pinsFingerprint, serialized.text, function(token, failure, changed) {
       root.pinsBusy = false
       root.listOrderWriting = false
       var keepGeneration = opts.keepListPickerGeneration
       if (opts.listOrder && root.pendingListOrder && (root.listPickerMode === "lists" || root.listPickerReturn))
         keepGeneration = root.listPickerGeneration
-      if (exitCode !== 0 || output !== "ok\n") {
-        root.reportPinError(root.jobError(
-          opts.listOperation ? "Could not update lists" : "Could not save pinned entries",
-          exitCode, errors))
+      if (!token) {
+        if (failure) root.reportPinError(failure)
+        else if (root.pinActionError === root.savedItemsChanged) root.clearPinActionError()
         // The file may or may not have been replaced (a failure or timeout can come
         // after the rename). Read back what is on disk first; failure cleanup runs
         // only against that state, and not at all if it cannot be read.
         root.startPinsRead(function(readOk) {
-          if (readOk && onFailure) onFailure()
-        }, root.listPickerMode === "lists" || root.listPickerReturn ? keepGeneration : undefined)
+          if (!readOk) root.reportPinError(root.pinsError, true)
+          else {
+            if (changed) root.reportPinError(root.savedItemsChanged)
+            if (onFailure) onFailure()
+          }
+        }, root.listPickerMode === "lists" || root.listPickerReturn ? keepGeneration : undefined, true)
         return
       }
+      root.pinsFingerprint = token
       root.clearPinActionError()
       // A read requested during a move discarded the queue. Read the committed order now.
       if (opts.listOrder && !root.pendingListOrder) {
@@ -2997,13 +3174,11 @@ Item {
       if (onSuccess) onSuccess(hadOpenCard)
       var released = ClipboardHistory.releasedImagePaths(previousStore, serialized.store)
       for (var i = 0; i < released.length; i++) root.releasePinnedImage(released[i])
-    }, root.pinsJobTimeout)
+    }, opts.listOperation ? "Could not update lists" : "Could not save pinned entries")
   }
 
   function validPinnedImagePath(path) {
-    var prefix = root.pinsImageDirectory + "/"
-    return typeof path === "string" && path.indexOf(prefix) === 0
-      && /^[0-9a-f]{64}\.(png|jpg|jpeg|webp|gif|bmp|tif|tiff)$/.test(path.slice(prefix.length))
+    return !!ClipboardHistory.privateImageName(path, root.pinsImageDirectory)
   }
 
   function reportPinError(message, stateError) {
@@ -3026,8 +3201,9 @@ Item {
   // reference the same content-named copy.
   function releasePinnedImage(path) {
     if (!path) return
-    if (root.pendingImageReleases.indexOf(path) < 0)
-      root.pendingImageReleases = root.pendingImageReleases.concat([path])
+    var fingerprint = root.pinsFingerprint
+    if (!root.pendingImageReleases.some(function(job) { return job.path === path && job.fingerprint === fingerprint }))
+      root.pendingImageReleases = root.pendingImageReleases.concat([{path: path, fingerprint: fingerprint}])
     root.drainImageReleases()
   }
 
@@ -3038,14 +3214,16 @@ Item {
       return
     }
     while (root.pendingImageReleases.length > 0) {
-      var path = root.pendingImageReleases[0]
+      var release = root.pendingImageReleases[0]
+      var path = release.path
       root.pendingImageReleases = root.pendingImageReleases.slice(1)
-      if (!path || !root.validPinnedImagePath(path) || ClipboardHistory.storeImageReferenced(root.store, path))
+      if (release.fingerprint !== root.pinsFingerprint || !root.validPinnedImagePath(path)
+          || ClipboardHistory.storeImageReferenced(root.store, path))
         continue
       root.pinsBusy = true
-      root.runWorkerJob("unpin-image", [path], "", function(exitCode, output, errors) {
+      root.runWorkerJob("unpin-image", [path, release.fingerprint], "", function(exitCode, output, errors) {
         root.pinsBusy = false
-        if (exitCode !== 0 || output !== "ok\n")
+        if (exitCode !== 4 && (exitCode !== 0 || output !== "ok\n"))
           root.reportPinError(root.jobError("Could not remove the pinned image copy", exitCode, errors))
         root.drainImageReleases()
       }, root.pinsJobTimeout)
@@ -3100,8 +3278,8 @@ Item {
     var generation = root.openGeneration
     root.runWorkerJob("pin-image", [imageSource, suffix], "", function(exitCode, output, errors) {
       root.pinsBusy = false
-      var copy = output.split("\n")[0]
-      if (exitCode !== 0 || output !== copy + "\nok\n" || !root.validPinnedImagePath(copy)) {
+      var report = /^(created|reused)\n([^\r\n]+)\nok\n$/.exec(output)
+      if (exitCode !== 0 || !report || !root.validPinnedImagePath(report[2])) {
         root.reportPinError(root.jobError(copyErrorPrefix, exitCode, errors))
         return
       }
@@ -3109,7 +3287,8 @@ Item {
       // write starts synchronously, so it sees the opening that began the copy.
       root.publishedImageGeneration = generation
       try {
-        onPublished({ type: "image", path: copy, mime: entry.mime, capturedAt: entry.capturedAt }, imageSource, copy)
+        onPublished({ type: "image", path: report[2], mime: entry.mime, capturedAt: entry.capturedAt },
+          imageSource, report[1] === "created" ? report[2] : "")
       } finally {
         root.publishedImageGeneration = -1
       }

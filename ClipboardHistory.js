@@ -1520,6 +1520,165 @@ function serializeStore(store) {
   return { status: "ok", text: text, store: validated.store }
 }
 
+function privateImageName(path, directory) {
+  var prefix = directory.replace(/\/+$/, "") + "/"
+  if (typeof path !== "string" || path.indexOf(prefix) !== 0) return ""
+  var name = path.slice(prefix.length)
+  return /^[0-9a-f]{64}\.(png|jpg|jpeg|webp|gif|bmp|tif|tiff)$/.test(name) ? name : ""
+}
+
+function rerootImagePaths(store, fromDir, toDir) {
+  var destination = toDir.replace(/\/+$/, "")
+  var movedPaths = Object.create(null)
+  var changed = false
+  var items = store.items.map(function(item) {
+    var name = item.entry.type === "image" && privateImageName(item.entry.path, fromDir)
+    if (!name) return item
+    changed = true
+    var path = destination + "/" + name
+    movedPaths[path] = item.id
+    return Object.assign({}, item, {entry: Object.assign({}, item.entry, {path: path})})
+  })
+  if (!changed) return store
+  // A newly rooted path can occupy another saved image's optional history alias.
+  items.forEach(function(item, index) {
+    var owner = movedPaths[item.sourcePath]
+    if (owner && owner !== item.id) {
+      items[index] = Object.assign({}, item)
+      delete items[index].sourcePath
+    }
+  })
+  return Object.assign({}, store, {items: items})
+}
+
+function mergeStores(base, other) {
+  // Validation supplies independent, normalized arrays for the candidate. Never
+  // expose a partially merged store, including when remapped references hit a cap.
+  var left = validateInMemoryStore(base)
+  var right = validateInMemoryStore(other)
+  function refused(status) { return { status: status, store: base } }
+  if (left.status !== "ok") return refused(left.status)
+  if (right.status !== "ok") return refused(right.status)
+  var merged = left.store
+  var incoming = right.store
+  var taken = storeIdSet(merged)
+  var reserved = Object.assign(Object.create(null), taken, storeIdSet(incoming))
+  function availableId(id, prefix) {
+    if (taken[id]) id = nextStoreId(prefix, reserved)
+    taken[id] = true
+    reserved[id] = true
+    return id
+  }
+
+  var changed = false
+  var byKey = Object.create(null)
+  var remap = Object.create(null)
+  var imageAliases = Object.create(null)
+  var textLength = left.aggregateTextLength
+  // Only entry keys participate in merging. An image's sourcePath is a
+  // history lookup alias and may have pointed at different bytes on each host.
+  function indexItem(item) {
+    entryMatchKeys(item.entry).forEach(function(key) { byKey[key] = item })
+    if (item.sourcePath) imageAliases["image:" + item.sourcePath] = item
+  }
+  merged.items.forEach(indexItem)
+  for (var i = 0; i < incoming.items.length; i++) {
+    var item = incoming.items[i]
+    var originalId = item.id
+    var keys = entryMatchKeys(item.entry)
+    var match = null
+    for (var k = 0; k < keys.length && !match; k++) match = byKey[keys[k]]
+    if (match) {
+      if (!match.name && item.name) {
+        match.name = item.name
+        changed = true
+      }
+      remap[originalId] = match.id
+    } else {
+      if (item.entry.type === "image") {
+        var pathKey = entryKey(item.entry)
+        var aliasOwner = imageAliases[pathKey]
+        if (aliasOwner) {
+          delete aliasOwner.sourcePath
+          delete imageAliases[pathKey]
+        }
+        if (item.sourcePath) {
+          var alias = "image:" + item.sourcePath
+          var sharedOwner = imageAliases[alias]
+          if (sharedOwner) {
+            // Two different images claim one history path, so it identifies neither.
+            // Keeping it on either item would match (and delete) the wrong history copy.
+            delete sharedOwner.sourcePath
+            delete imageAliases[alias]
+            delete item.sourcePath
+          } else if (byKey[alias]) delete item.sourcePath
+        }
+      }
+      indexItem(item)
+      item.id = availableId(originalId, "i")
+      merged.items.push(item)
+      if (item.entry.type === "text") textLength += item.entry.text.length
+      remap[originalId] = item.id
+      changed = true
+    }
+  }
+  if (merged.items.length > maxSavedItems) return refused("items-full")
+  if (textLength > maxAggregateTextLength) return refused("aggregate-text-limit")
+
+  function appendExtra(target, source) {
+    var seen = Object.create(null)
+    target.forEach(function(id) { seen[id] = true })
+    source.forEach(function(id) {
+      var mapped = remap[id]
+      if (!seen[mapped]) {
+        target.push(mapped)
+        seen[mapped] = true
+        changed = true
+      }
+    })
+  }
+  appendExtra(merged.pinned, incoming.pinned)
+  if (merged.pinned.length > maxPins) return refused("pins-full")
+  var byId = Object.create(null)
+  var byName = Object.create(null)
+  merged.lists.forEach(function(list) {
+    byId[list.id] = byName[list.name.toLowerCase()] = list
+  })
+  // Reserve every ID match before an earlier name match can claim its list.
+  var usedNames = Object.create(null)
+  merged.lists.concat(incoming.lists).forEach(function(list) { usedNames[list.name.toLowerCase()] = true })
+  incoming.lists.forEach(function(list) {
+    if (byId[list.id]) delete byName[byId[list.id].name.toLowerCase()]
+  })
+  for (var l = 0; l < incoming.lists.length; l++) {
+    var list = incoming.lists[l]
+    var target = byId[list.id] || byName[list.name.toLowerCase()]
+    if (!target) {
+      var name = list.name
+      if (listNameStatus(merged, name) === "name-taken") {
+        var number = 2
+        do {
+          var suffix = " " + number++
+          var stem = list.name.slice(0, maxListNameLength - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd()
+          name = stem + suffix
+        } while (usedNames[name.toLowerCase()])
+        usedNames[name.toLowerCase()] = true
+      }
+      target = { id: availableId(list.id, "l"), name: name, createdAt: list.createdAt, items: [] }
+      merged.lists.push(target)
+      changed = true
+    }
+    appendExtra(target.items, list.items)
+    if (target.items.length > maxListItems) return refused("list-full")
+  }
+  if (merged.lists.length > maxLists) return refused("lists-full")
+  if (!changed) return { status: "noop", store: base }
+  var serialized = serializeStore(merged)
+  if (serialized.status !== "ok")
+    return refused(serialized.status === "oversized" ? "file-size-limit" : serialized.status)
+  return { status: "ok", store: serialized.store }
+}
+
 function storePins(store) {
   if (!store || typeof store !== "object" || !Array.isArray(store.items) || !Array.isArray(store.pinned))
     return []
@@ -2597,6 +2756,8 @@ if (typeof module !== "undefined") {
     validateStore: validateStore,
     parseStore: parseStore,
     serializeStore: serializeStore,
+    mergeStores: mergeStores,
+    rerootImagePaths: rerootImagePaths,
     storePins: storePins,
     findSavedItem: findSavedItem,
     findSavedItemById: findSavedItemById,

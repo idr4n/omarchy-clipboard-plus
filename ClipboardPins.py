@@ -131,29 +131,35 @@ def _write_all(fd, data):
         written += count
 
 
-def _verify_existing(directory_fd, name, digest):
-    """Reuse NAME only if it is this user's private, singly linked copy of the same bytes."""
+def _verify_existing(directory_fd, name, digest, require_private=True, missing_ok=False):
+    """Verify owned regular-file bytes. A reusable destination must also be private and singly linked."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC,
                      dir_fd=directory_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise PinError("The pinned image is missing.") from None
     except OSError:
         raise PinError("A different file already uses the pinned image name.") from None
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != PRIVATE_FILE or info.st_nlink != 1):
+                or (require_private and (stat.S_IMODE(info.st_mode) != PRIVATE_FILE or info.st_nlink != 1))):
             raise PinError("A different file already uses the pinned image name.")
         existing = hashlib.sha256()
         for chunk in _read_chunks(fd, "Unable to read the existing pinned image"):
             existing.update(chunk)
-        if existing.hexdigest() != digest:
+        verified = os.fstat(fd)
+        if existing.hexdigest() != digest or verified.st_ctime_ns != info.st_ctime_ns:
             raise PinError("A different file already uses the pinned image name.")
+        return verified
     finally:
         _close(fd)
 
 
-def pin(directory, source, suffix):
-    """Copy SOURCE into DIRECTORY as SHA256.SUFFIX and return the published path."""
+def pin(directory, source, suffix, expected_name=None):
+    """Copy SOURCE into DIRECTORY as SHA256.SUFFIX and return (path, created)."""
     if suffix not in SUFFIXES:
         raise PinError("Unsupported image suffix.")
     descriptors = []
@@ -188,22 +194,26 @@ def pin(directory, source, suffix):
         except OSError as error:
             raise _failure("Unable to flush the pinned image", error) from None
         name = "%s.%s" % (digest.hexdigest(), suffix)
+        if expected_name is not None and name != expected_name:
+            raise PinError("The old pinned image does not match its content name.")
+        created = True
         try:
             # The kernel refuses an existing name; nothing is ever replaced.
             os.link("/proc/self/fd/%d" % staging_fd, name, dst_dir_fd=directory_fd,
                     follow_symlinks=True)
         except FileExistsError:
+            created = False
             _verify_existing(directory_fd, name, digest.hexdigest())
         except OSError as error:
             raise _failure("Unable to publish the pinned image", error) from None
         _sync_directory(directory_fd)
-        return os.path.join(directory, name)
+        return os.path.join(directory, name), created
     finally:
         for fd in descriptors:
             _close(fd)
 
 
-def unpin(directory, path):
+def unpin(directory, path, before_unlink=None):
     """Remove PATH when it is a content-named regular file of this user inside DIRECTORY."""
     name = os.path.basename(path)
     if os.path.dirname(path) != directory or not CONTENT_NAME.match(name):
@@ -212,27 +222,36 @@ def unpin(directory, path):
     if directory_fd is None:
         return
     try:
-        try:
-            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            raise PinError("Refusing to remove something that is not a regular file of this user.")
-        try:
-            os.unlink(name, dir_fd=directory_fd)
-        except FileNotFoundError:
-            return
-        except OSError as error:
-            raise _failure("Unable to remove the pinned image", error) from None
-        _sync_directory(directory_fd)
+        _unpin_at(directory_fd, name, before_unlink=before_unlink)
     finally:
         _close(directory_fd)
+
+
+def _unpin_at(directory_fd, name, verified=None, before_unlink=None):
+    try:
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise PinError("Refusing to remove something that is not a regular file of this user.")
+    if verified is not None and (not os.path.samestat(info, verified) or info.st_ctime_ns != verified.st_ctime_ns):
+        return
+    if before_unlink:
+        before_unlink()
+    try:
+        os.unlink(name, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise _failure("Unable to remove the pinned image", error) from None
+    _sync_directory(directory_fd)
 
 
 def main(arguments):
     try:
         if len(arguments) == 4 and arguments[0] == "pin":
-            sys.stdout.write(pin(arguments[1], arguments[2], arguments[3]) + "\n")
+            path, _ = pin(*arguments[1:])
+            print(path)
         elif len(arguments) == 3 and arguments[0] == "unpin":
             unpin(arguments[1], arguments[2])
         else:
