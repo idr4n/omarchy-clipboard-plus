@@ -289,14 +289,19 @@ Item {
   property int contentSpacing: Style.spacing.md
   property int headerHeight: Math.max(Style.space(38), Style.font.title + Style.spacing.controlPaddingY * 2)
   property int footerHeight: Math.max(Style.space(28), Style.font.caption + Style.spacing.controlPaddingY)
-  property int cardWidth: Math.min(Style.space(940), panel.width - Style.gapsOut * 2)
+  // The card's largest size. Image previews decode at it, not at the card's current
+  // size: a hidden panel reports 0×0, so the current size changes on every open,
+  // and each change decoded the image again, blank meanwhile.
+  readonly property int cardMaxWidth: Style.space(940)
+  readonly property int cardMaxHeight: Style.space(640)
+  property int cardWidth: Math.min(root.cardMaxWidth, panel.width - Style.gapsOut * 2)
   property real cardHeight: root.fullRowCapacity > 0
     ? Math.min(root.cardHeightLimit, root.listChromeHeight
       + root.fullRowCapacity * (root.rowHeight + resultList.spacing) - resultList.spacing)
     : root.cardHeightLimit
   property int rowHeight: Math.max(Style.space(64), Style.font.title + Style.font.caption + Style.space(24))
   // Fit the viewport to whole rows without tying its height to results or scroll position.
-  readonly property real cardHeightLimit: Math.max(0, Math.min(Style.space(640), panel.height - Style.gapsOut * 2))
+  readonly property real cardHeightLimit: Math.max(0, Math.min(root.cardMaxHeight, panel.height - Style.gapsOut * 2))
   property int searchFieldHeight: Math.max(root.headerHeight + Style.space(6), filterBar.height + Style.space(16))
   // Breathing room between the search field and the list/preview, as in the reference layout.
   property int searchGap: Math.max(root.contentSpacing * 2, Style.space(22))
@@ -4965,14 +4970,36 @@ Item {
                     && (!!fileStatus || compactImage.status === Image.Error)
                 }
 
+                // A rebuild empties the model before refilling it, so activeRow is null
+                // for a moment. The source keeps its URL through that gap: set back to the
+                // same URL it does not reload. Cleared, a preview-sized screenshot is
+                // over Qt's 2 MB cache for released images and is decoded again, blank
+                // meanwhile, which flashed the preview when the saved-item read finished.
+                // The value falls back to the current source as well, because it can
+                // update before `when` does.
+                Binding {
+                  target: compactImage
+                  property: "source"
+                  when: !!previewPane.activeRow
+                  restoreMode: Binding.RestoreNone
+                  value: !previewPane.activeRow ? compactImage.source
+                    : !(previewPane.activeRow.stored && root.missingImageUrls[previewPane.activeRow.previewImage])
+                      ? previewPane.activeRow.previewImage : ""
+                }
+
                 Image {
                   id: compactImage
+                  // The file last shown in full. Each open gives the panel a new window,
+                  // and its pixel ratio reloads the image although source and size are
+                  // unchanged; the picture stays up through that reload. A different
+                  // file is never retained, so the preview never shows the previous entry.
+                  property string shownSource: ""
+                  onStatusChanged: if (status === Image.Ready) shownSource = String(source)
+                  retainWhileLoading: String(source) !== "" && String(source) === shownSource
                   visible: previewPane.activeRow && previewPane.activeRow.previewImage
                   anchors.fill: parent
-                  source: previewPane.activeRow && !(previewPane.activeRow.stored && root.missingImageUrls[previewPane.activeRow.previewImage])
-                    ? previewPane.activeRow.previewImage : ""
-                  sourceSize.width: Math.max(1, root.cardWidth)
-                  sourceSize.height: Math.max(1, root.cardHeight)
+                  sourceSize.width: root.cardMaxWidth
+                  sourceSize.height: root.cardMaxHeight
                   fillMode: Image.PreserveAspectFit
                   asynchronous: true
                   smooth: true
@@ -5126,8 +5153,8 @@ Item {
           anchors.top: expandedBody.top
           anchors.bottom: expandedTruncation.top
           source: root.expandedSource && root.expandedSource.itemId && root.missingImageUrls[root.expandedImage] ? "" : root.expandedImage
-          sourceSize.width: Math.max(1, root.cardWidth)
-          sourceSize.height: Math.max(1, root.cardHeight)
+          sourceSize.width: root.cardMaxWidth
+          sourceSize.height: root.cardMaxHeight
           fillMode: Image.PreserveAspectFit
           asynchronous: true
           smooth: true
